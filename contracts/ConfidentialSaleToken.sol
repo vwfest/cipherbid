@@ -9,14 +9,16 @@ import {IERC7984} from "./IERC7984.sol";
 /**
  * @title ConfidentialSaleToken
  * @notice ERC-7984 Confidential Launch Token (6 decimals) for CipherBid sealed-bid token sales.
- *         Because both payment (cUSDCMock) and launch token allocations are ERC-7984 confidential,
- *         individual bidder allocations remain 100% encrypted even during and after claim().
+ *         Tracks plaintext _mintedSupply to prevent uint64 overflow under FHE, and exposes
+ *         a rate-capped testnet faucetMint() so any judge or tester can launch a test sale.
  */
 contract ConfidentialSaleToken is ZamaBscConfig, Ownable, IERC7984 {
     string private _name;
     string private _symbol;
     uint8 private constant _DECIMALS = 6;
+    uint64 public constant MAX_FAUCET_MINT = 1_000_000 * 1_000_000; // 1,000,000 CBR per call
 
+    uint64 private _mintedSupply;
     euint64 private _totalSupply;
     mapping(address holder => euint64 balance) private _balances;
     mapping(address holder => mapping(address spender => uint48 until)) private _operators;
@@ -28,6 +30,9 @@ contract ConfidentialSaleToken is ZamaBscConfig, Ownable, IERC7984 {
 
     error InvalidReceiver(address receiver);
     error InvalidSender(address sender);
+    error InvalidMintAmount(uint64 amount);
+    error SupplyCapExceeded(uint64 currentSupply, uint64 requested);
+    error FaucetCapExceeded(uint64 requested, uint64 maxPerCall);
     error UnauthorizedSpender(address holder, address spender);
     error UnauthorizedEncryptedAmount(euint64 amount, address caller);
     error UnauthorizedMinter(address caller);
@@ -61,6 +66,10 @@ contract ConfidentialSaleToken is ZamaBscConfig, Ownable, IERC7984 {
         return _DECIMALS;
     }
 
+    function mintedSupply() external view returns (uint64) {
+        return _mintedSupply;
+    }
+
     function confidentialTotalSupply() external view override returns (euint64) {
         return _totalSupply;
     }
@@ -79,11 +88,31 @@ contract ConfidentialSaleToken is ZamaBscConfig, Ownable, IERC7984 {
     }
 
     /**
-     * @notice Mints plaintext-specified supply into encrypted balance (used when funding a new sale).
+     * @notice Authorized mint with strict uint64 supply-cap protection.
      */
     function mint(address to, uint64 amount) external returns (euint64 minted) {
         if (!isMinter[msg.sender]) revert UnauthorizedMinter(msg.sender);
+        return _mintChecked(to, amount);
+    }
+
+    /**
+     * @notice Testnet faucet mint (capped at 1,000,000 CBR per call) so any judge or tester
+     *         can spin up and test a full Confidential Sealed-Bid Token Sale end-to-end.
+     */
+    function faucetMint(uint64 amount) external returns (euint64 minted) {
+        if (amount == 0) revert InvalidMintAmount(amount);
+        if (amount > MAX_FAUCET_MINT) revert FaucetCapExceeded(amount, MAX_FAUCET_MINT);
+        return _mintChecked(msg.sender, amount);
+    }
+
+    function _mintChecked(address to, uint64 amount) internal returns (euint64 minted) {
         if (to == address(0)) revert InvalidReceiver(to);
+        if (amount == 0) revert InvalidMintAmount(amount);
+        if (uint256(_mintedSupply) + uint256(amount) > type(uint64).max) {
+            revert SupplyCapExceeded(_mintedSupply, amount);
+        }
+
+        _mintedSupply += amount;
 
         euint64 encAmount = FHE.asEuint64(amount);
         euint64 current = _balances[to];

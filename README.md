@@ -63,19 +63,22 @@ Standard on-chain token sales expose every bid size and price in the public memp
 
 ## 4. Security & HCU Engineering
 
-- **Strict FHE ACL Hygiene:** Every individual bid handle (`deposit`, `maxPrice`, `allocatedTokens`, `actualCost`, `refund`) is granted **only** to `address(this)` and the bidder (`FHE.allow`). Neither other bidders, the seller, nor public decryption can read any individual bid.
-- **HCU-Safe Scalar `euint64` Math + Paginated Settlement:** Settlement avoids `euint128` encrypted-by-encrypted multiplication, using scalar `FHE.div(euint64, uint64)` and `FHE.mul(euint64, uint64)` on whole-token units so `actualCost = allocatedWhole * clearingPrice <= deposit` with zero rounding underflow. Larger sales (up to 64 bidders) can settle across multiple transactions via `beginSettlement()` + `settleBatch()`, preventing `HCUTransactionDepthLimitExceeded`.
-- **ERC-7984 Silent-Zero Insolvency Guard:** `submitBid()` records the actual `euint64` returned by `cUSDCMock.confidentialTransferFrom()`. If a bidder has insufficient balance, ERC-7984 silently transfers `0` without leaking balance via revert, keeping the escrow 100% solvent.
-- **Reentrancy & Replay Protection:** OpenZeppelin `ReentrancyGuard` on all external state-changing functions, Checks-Effects-Interactions on `claim()` and `withdrawProceeds()`, strict single-bid-per-wallet enforcement, and KMS `FHE.checkSignatures()` verification on `finalizePublicTotals()`.
-
+- **Solvent ERC-7984 Escrow (C-1):** `createSale()` captures the *actual* `euint64` handle returned by `saleToken.confidentialTransferFrom()` into `fundedTokens` and derives settlement supply (`remainingWhole`) and `unsoldTokens` strictly from `fundedTokens`. Rejects `saleToken == paymentToken`, past `endTime`, and stale `startTime`, eliminating zero-capital cross-sale drains.
+- **Zero Permanent Fund Lock (H-1):** Once `beginSettlement()` locks `clearingPrice`, `settleBatch()` is permissionless so no seller can stall settlement. If any sale remains unsettled more than `7 days` past `endTime`, anyone can call `cancelUnsettledSale()` to unlock 100% confidential `cUSDCMock` refunds (+ optional `bidBondWei`).
+- **Optional Anti-Sybil Bid Bond (H-2):** Sellers may set an optional refundable native `bidBondWei` (`0` for frictionless testnet sales), refunded cleanly on `claim()` or `claimRefund()`.
+- **Isolated Refund Path (M-1):** `claimRefund()` and `claimTokens()` track independent state flags, and one-click `claim()` delivers `cUSDCMock` refunds first with `try/catch` around `saleToken` delivery—so a broken or malicious launch token can never trap bidder funds.
+- **Fair Randomized Settlement Order (M-2):** `_initSettlement()` derives a deterministic pseudo-random `settlementOffset` from `block.prevrandao` + `blockhash(block.number - 1)`, eliminating index-0 FIFO sniping at zero extra FHE HCU cost.
+- **3-Bidder k-Anonymity Gate (M-3):** Aggregate totals (`totalRaised`, `totalSold`) are only marked publicly decryptable when `bidderCount >= 3`, preventing deduction of individual fills in 1–2 bidder sales.
+- **Strict FHE ACL Hygiene & Supply Cap (M-4):** Every individual bid handle is granted **only** to `address(this)` and the bidder (`FHE.allow`). `ConfidentialSaleToken` tracks `_mintedSupply` against `type(uint64).max` and provides a capped testnet `faucetMint()` (≤ 1M CBR/call) so any judge can test the full sale lifecycle.
+- **HCU-Safe Scalar `euint64` Math:** Single-tx `settleSale()` is capped at `<= 8` bidders (`UsePaginatedSettlement` directs larger sales to `beginSettlement()` + `settleBatch()`), avoiding `HCUTransactionDepthLimitExceeded`.
 ---
 
 ## 5. Verified BSC Testnet Infrastructure (Chain 97)
 
 | Contract | Address |
 | --- | --- |
-| `ConfidentialSealedBidSale` (CipherBid) | [`0x7c9257cc92d36b1cc51866d7a1d336148ff85fd3`](https://testnet.bscscan.com/address/0x7c9257cc92d36b1cc51866d7a1d336148ff85fd3) |
-| `ConfidentialSaleToken` (CBR, ERC-7984) | [`0xce2fb5f9bfc7ca697194b6128e7032e9590b223a`](https://testnet.bscscan.com/address/0xce2fb5f9bfc7ca697194b6128e7032e9590b223a) |
+| `ConfidentialSealedBidSale` (CipherBid) | [`0x353f68169f4d2f78b441cfa6dea35248a3e71bb2`](https://testnet.bscscan.com/address/0x353f68169f4d2f78b441cfa6dea35248a3e71bb2) |
+| `ConfidentialSaleToken` (CBR, ERC-7984) | [`0x2e5e970b1f7626c4f9ef10a63f4ac415cc81c560`](https://testnet.bscscan.com/address/0x2e5e970b1f7626c4f9ef10a63f4ac415cc81c560) |
 | `cUSDCMock` (ERC-7984 Confidential Wrapper) | `0xbD875FBC6048461f703691793049Da082CeF9e78` |
 | `USDCMock` (Mintable 6-dec Underlying ERC-20) | `0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC` |
 | Zama `BNB_ACL_HOST` | `0x9Adac873Ae2f737AF011f0778305Cff0B220ac36` |

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Clock,
   Eye,
@@ -23,22 +24,28 @@ import {
   createWalletClient,
   custom,
   http,
+  type Abi,
   type PublicClient,
   type WalletClient,
 } from "viem";
 import { bscTestnet } from "viem/chains";
 import {
   ADDRESSES,
+  BNB_FAUCET_URL,
   BSCSCAN_BASE,
   BSC_TESTNET_CHAIN_ID,
   BSC_TESTNET_RPC_URL,
   CUSDC_MOCK_ABI,
+  MAX_SINGLE_TX_SETTLE,
   SALE_TOKEN_ABI,
   SEALED_BID_SALE_ABI,
+  SETTLEMENT_TIMEOUT_SEC,
   TOKEN_UNIT,
   USDC_MOCK_ABI,
   formatMicro,
-  parseMicro,
+  formatWalletError,
+  isNonZeroHandle,
+  parseMicroStrict,
   shortAddr,
   shortHandle,
 } from "./config/contracts";
@@ -66,10 +73,13 @@ interface SaleView {
   startTime: bigint;
   endTime: bigint;
   maxBidders: number;
+  bidBondWei: bigint;
   clearingPrice: bigint;
+  settlementOffset: number;
   settledCount: bigint;
-  status: number; // 0 Open, 1 Closed, 2 Settling, 3 Settled
+  status: number; // 0 Open, 1 Closed, 2 Settling, 3 Settled, 4 Cancelled
   proceedsWithdrawn: boolean;
+  publicTotalsEnabled: boolean;
   publicTotalsFinalized: boolean;
   clearTotalRaised: bigint;
   clearTotalSold: bigint;
@@ -83,7 +93,8 @@ interface BidHandlesView {
   actualCost: `0x${string}`;
   refund: `0x${string}`;
   exists: boolean;
-  claimed: boolean;
+  tokensClaimed: boolean;
+  refundClaimed: boolean;
 }
 
 interface DecryptedBidView {
@@ -104,7 +115,13 @@ declare global {
   }
 }
 
-const STATUS_LABELS = ["Open for Sealed Bids", "Bidding Closed", "Settling", "Settled"] as const;
+const STATUS_LABELS = [
+  "Open for Sealed Bids",
+  "Bidding Closed",
+  "Settling Batches",
+  "Settled",
+  "Cancelled (Refunds Open)",
+] as const;
 
 function formatCountdown(endTimeSec: bigint, nowSec: number): string {
   const diff = Number(endTimeSec) - nowSec;
@@ -129,6 +146,7 @@ export default function App() {
 
   // Balances
   const [usdcBalance, setUsdcBalance] = useState<bigint>(0n);
+  const [hasCUsdcHandle, setHasCUsdcHandle] = useState<boolean>(false);
   const [cUsdcBalanceClear, setCUsdcBalanceClear] = useState<bigint | null>(null);
 
   // Sales & active sale state
@@ -157,7 +175,6 @@ export default function App() {
     []
   );
 
-  // Tick live countdown every second
   useEffect(() => {
     const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
     return () => clearInterval(id);
@@ -167,16 +184,70 @@ export default function App() {
     setToast({ kind, text });
   }, []);
 
+  /**
+   * Simulates contract call before signing, sends tx, waits for receipt, and throws
+   * if receipt.status === "reverted" (never reports a reverted tx as success).
+   */
+  const sendAndVerifyTx = useCallback(
+    async (params: {
+      contractAddress: `0x${string}`;
+      abi: Abi;
+      functionName: string;
+      args?: readonly unknown[];
+      value?: bigint;
+      skipSimulate?: boolean;
+    }) => {
+      if (!walletClient || !address) throw new Error("Wallet not connected.");
+      if (!params.skipSimulate) {
+        await publicClient.simulateContract({
+          account: address,
+          address: params.contractAddress,
+          abi: params.abi,
+          functionName: params.functionName,
+          args: params.args,
+          value: params.value,
+        });
+      }
+      const hash = await walletClient.writeContract({
+        account: address,
+        chain: bscTestnet,
+        address: params.contractAddress,
+        abi: params.abi,
+        functionName: params.functionName,
+        args: params.args,
+        value: params.value,
+      });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status === "reverted") {
+        throw new Error(`Transaction reverted on-chain (${shortHandle(hash)}).`);
+      }
+      return receipt;
+    },
+    [walletClient, address, publicClient]
+  );
+
   const refreshData = useCallback(async () => {
     try {
       if (address) {
-        const bal = await publicClient.readContract({
-          address: ADDRESSES.usdcMock,
-          abi: USDC_MOCK_ABI,
-          functionName: "balanceOf",
-          args: [address],
-        });
+        const [bal, cHandle] = await Promise.all([
+          publicClient.readContract({
+            address: ADDRESSES.usdcMock,
+            abi: USDC_MOCK_ABI,
+            functionName: "balanceOf",
+            args: [address],
+          }),
+          publicClient.readContract({
+            address: ADDRESSES.cUsdcMock,
+            abi: CUSDC_MOCK_ABI,
+            functionName: "confidentialBalanceOf",
+            args: [address],
+          }),
+        ]);
         setUsdcBalance(bal);
+        setHasCUsdcHandle(isNonZeroHandle(cHandle));
+      } else {
+        setUsdcBalance(0n);
+        setHasCUsdcHandle(false);
       }
 
       if (!contractReady) {
@@ -230,7 +301,8 @@ export default function App() {
           actualCost: handles[3],
           refund: handles[4],
           exists: handles[5],
-          claimed: handles[6],
+          tokensClaimed: handles[6],
+          refundClaimed: handles[7],
         });
       } else {
         setMyBidHandles(null);
@@ -244,7 +316,6 @@ export default function App() {
     refreshData();
   }, [refreshData]);
 
-  // Listen for MetaMask account/chain changes
   useEffect(() => {
     const eth = window.ethereum;
     if (!eth?.on) return;
@@ -265,28 +336,34 @@ export default function App() {
     };
   }, []);
 
-  const switchToBscTestnet = useCallback(async () => {
-    if (!window.ethereum) return;
+  const switchToBscTestnet = useCallback(async (): Promise<boolean> => {
+    if (!window.ethereum) return false;
     try {
       await window.ethereum.request({
         method: "wallet_switchEthereumChain",
         params: [{ chainId: "0x61" }],
       });
       setChainId(97);
+      return true;
     } catch {
-      await window.ethereum.request({
-        method: "wallet_addEthereumChain",
-        params: [
-          {
-            chainId: "0x61",
-            chainName: "BNB Smart Chain Testnet",
-            nativeCurrency: { name: "tBNB", symbol: "tBNB", decimals: 18 },
-            rpcUrls: [BSC_TESTNET_RPC_URL],
-            blockExplorerUrls: [BSCSCAN_BASE],
-          },
-        ],
-      });
-      setChainId(97);
+      try {
+        await window.ethereum.request({
+          method: "wallet_addEthereumChain",
+          params: [
+            {
+              chainId: "0x61",
+              chainName: "BNB Smart Chain Testnet",
+              nativeCurrency: { name: "tBNB", symbol: "tBNB", decimals: 18 },
+              rpcUrls: [BSC_TESTNET_RPC_URL],
+              blockExplorerUrls: [BSCSCAN_BASE],
+            },
+          ],
+        });
+        setChainId(97);
+        return true;
+      } catch {
+        return false;
+      }
     }
   }, []);
 
@@ -303,7 +380,7 @@ export default function App() {
       const hexChain = (await window.ethereum.request({
         method: "eth_chainId",
       })) as string;
-      const cid = parseInt(hexChain, 16);
+      let cid = parseInt(hexChain, 16);
       setAddress(accs[0] ?? null);
       setChainId(cid);
       const wc = createWalletClient({
@@ -312,69 +389,69 @@ export default function App() {
       });
       setWalletClient(wc);
       if (cid !== BSC_TESTNET_CHAIN_ID) {
-        await switchToBscTestnet();
+        const switched = await switchToBscTestnet();
+        if (switched) cid = BSC_TESTNET_CHAIN_ID;
       }
-      showToast("ok", "Wallet connected to BNB Smart Chain Testnet.");
+      if (cid === BSC_TESTNET_CHAIN_ID) {
+        showToast("ok", "Wallet connected to BNB Smart Chain Testnet.");
+      } else {
+        showToast("info", "Wallet connected—please switch to BNB Smart Chain Testnet (Chain 97).");
+      }
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Wallet connection cancelled.");
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
   }, [showToast, switchToBscTestnet]);
 
   const handleMintUsdc = async () => {
-    if (!walletClient || !address) return;
+    if (!address) return;
     setBusyStep("mint");
     try {
       showToast("info", "Minting $1,000 free test USDC...");
-      const hash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: ADDRESSES.usdcMock,
-        abi: USDC_MOCK_ABI,
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.usdcMock,
+        abi: USDC_MOCK_ABI as unknown as Abi,
         functionName: "mint",
         args: [address, 1_000n * TOKEN_UNIT],
       });
-      await publicClient.waitForTransactionReceipt({ hash });
       await refreshData();
       showToast("ok", "Minted $1,000 free test USDC! Next, shield it into private cUSDC.");
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Mint transaction failed.");
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
   };
 
   const handleShieldUsdc = async () => {
-    if (!walletClient || !address) return;
+    if (!address) return;
     setBusyStep("shield");
     try {
       const amount = usdcBalance >= 500n * TOKEN_UNIT ? 500n * TOKEN_UNIT : usdcBalance;
       showToast("info", "Step 1/2: Approving test USDC for private wrapper...");
-      const appHash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: ADDRESSES.usdcMock,
-        abi: USDC_MOCK_ABI,
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.usdcMock,
+        abi: USDC_MOCK_ABI as unknown as Abi,
         functionName: "approve",
         args: [ADDRESSES.cUsdcMock, amount],
       });
-      await publicClient.waitForTransactionReceipt({ hash: appHash });
 
       showToast("info", "Step 2/2: Shielding into encrypted cUSDC...");
-      const wrapHash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: ADDRESSES.cUsdcMock,
-        abi: CUSDC_MOCK_ABI,
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.cUsdcMock,
+        abi: CUSDC_MOCK_ABI as unknown as Abi,
         functionName: "wrap",
         args: [address, amount],
       });
-      await publicClient.waitForTransactionReceipt({ hash: wrapHash });
+      setCUsdcBalanceClear(null);
       await refreshData();
-      showToast("ok", `Shielded $${formatMicro(amount)} into private cUSDC! Click "Reveal" to decrypt your balance.`);
+      showToast(
+        "ok",
+        `Shielded $${formatMicro(amount)} into private cUSDC! Click "Reveal" to decrypt your balance.`
+      );
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Shield transaction failed.");
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
@@ -401,7 +478,7 @@ export default function App() {
       setCUsdcBalanceClear(clear);
       showToast("ok", `Your private cUSDC balance is $${formatMicro(clear)}.`);
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Could not decrypt balance.");
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
@@ -412,20 +489,43 @@ export default function App() {
     return sales.find((s) => s.id === selectedSaleId) ?? sales[0];
   }, [sales, selectedSaleId]);
 
+  const parsedBidMicro = parseMicroStrict(bidAmountInput);
+  const exceedsWalletCap = Boolean(
+    activeSale &&
+      activeSale.maxBidPerWallet > 0n &&
+      parsedBidMicro !== null &&
+      parsedBidMicro > activeSale.maxBidPerWallet
+  );
+
+  const saleWindowEnded = Boolean(activeSale && BigInt(nowSec) >= activeSale.endTime);
+  const saleNotStarted = Boolean(activeSale && BigInt(nowSec) < activeSale.startTime);
+  const canCloseSale = Boolean(
+    activeSale &&
+      activeSale.status === 0 &&
+      (saleWindowEnded ||
+        (activeSale.bidderCount >= BigInt(activeSale.maxBidders) &&
+          address?.toLowerCase() === activeSale.seller.toLowerCase()))
+  );
+  const canEmergencyCancel = Boolean(
+    activeSale &&
+      activeSale.status !== 3 &&
+      activeSale.status !== 4 &&
+      BigInt(nowSec) > activeSale.endTime + SETTLEMENT_TIMEOUT_SEC
+  );
+
   const handleSubmitSealedBid = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!walletClient || !address || !contractReady || !activeSale) return;
-    const bidMicro = parseMicro(bidAmountInput);
-    const priceMicro = parseMicro(maxPriceInput);
-    if (bidMicro <= 0n || priceMicro <= 0n) {
-      showToast("err", "Please enter a positive bid amount and max price.");
+    if (!address || !contractReady || !activeSale) return;
+    const bidMicro = parseMicroStrict(bidAmountInput);
+    const priceMicro = parseMicroStrict(maxPriceInput);
+    if (bidMicro === null || bidMicro <= 0n || priceMicro === null || priceMicro <= 0n) {
+      showToast("err", "Enter valid positive numbers (up to 6 decimal places) for bid amount and max price.");
       return;
     }
 
     const saleAddr = ADDRESSES.saleContract as `0x${string}`;
     setBusyStep("bid");
     try {
-      // 1. Check operator approval on cUSDCMock
       const approved = await publicClient.readContract({
         address: ADDRESSES.cUsdcMock,
         abi: CUSDC_MOCK_ABI,
@@ -434,19 +534,16 @@ export default function App() {
       });
       if (!approved) {
         showToast("info", "Step 1/3: Approving CipherBid to escrow your encrypted cUSDC...");
-        const until = Math.floor(Date.now() / 1000) + 86400 * 30;
-        const opHash = await walletClient.writeContract({
-          account: address,
-          chain: bscTestnet,
-          address: ADDRESSES.cUsdcMock,
-          abi: CUSDC_MOCK_ABI,
+        const block = await publicClient.getBlock();
+        const until = Number(block.timestamp + 86400n * 7n);
+        await sendAndVerifyTx({
+          contractAddress: ADDRESSES.cUsdcMock,
+          abi: CUSDC_MOCK_ABI as unknown as Abi,
           functionName: "setOperator",
           args: [saleAddr, until],
         });
-        await publicClient.waitForTransactionReceipt({ hash: opHash });
       }
 
-      // 2. Encrypt bid amount + max price locally in browser using Zama FHEVM SDK
       showToast("info", "Step 2/3: Encrypting your bid locally in your browser (Zama FHE)...");
       const encrypted = await encryptSealedBid({
         publicClient,
@@ -456,13 +553,10 @@ export default function App() {
         maxPriceMicro: priceMicro,
       });
 
-      // 3. Submit sealed bid on-chain
       showToast("info", "Step 3/3: Submitting encrypted bid to BNB Smart Chain Testnet...");
-      const txHash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: saleAddr,
-        abi: SEALED_BID_SALE_ABI,
+      await sendAndVerifyTx({
+        contractAddress: saleAddr,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
         functionName: "submitBid",
         args: [
           activeSale.id,
@@ -470,13 +564,14 @@ export default function App() {
           encrypted.encMaxPrice,
           encrypted.inputProof,
         ],
+        value: activeSale.bidBondWei,
+        skipSimulate: true, // FHE inputProof verification runs live on coprocessor
       });
-      await publicClient.waitForTransactionReceipt({ hash: txHash });
       setMyBidClear(null);
       await refreshData();
       showToast("ok", "Sealed bid submitted! Your amount and max price are 100% encrypted on-chain.");
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Sealed bid submission failed.");
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
@@ -509,83 +604,185 @@ export default function App() {
       });
       showToast("ok", "Decrypted your private bid & allocation!");
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Decryption failed.");
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
   };
 
   const handleClaim = async () => {
-    if (!walletClient || !address || !contractReady || !activeSale) return;
+    if (!contractReady || !activeSale) return;
     setBusyStep("claim");
     try {
       showToast("info", "Claiming your private tokens and cUSDC refund...");
-      const hash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: ADDRESSES.saleContract as `0x${string}`,
-        abi: SEALED_BID_SALE_ABI,
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.saleContract as `0x${string}`,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
         functionName: "claim",
         args: [activeSale.id],
       });
-      await publicClient.waitForTransactionReceipt({ hash });
       await refreshData();
       showToast("ok", "Claimed! Your launch tokens and any unused cUSDC refund arrived privately.");
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Claim failed.");
+      showToast("err", formatWalletError(err));
+    } finally {
+      setBusyStep(null);
+    }
+  };
+
+  const handleClaimRefundOnly = async () => {
+    if (!contractReady || !activeSale) return;
+    setBusyStep("claimRefund");
+    try {
+      showToast("info", "Claiming your isolated private cUSDC refund...");
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.saleContract as `0x${string}`,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
+        functionName: "claimRefund",
+        args: [activeSale.id],
+      });
+      await refreshData();
+      showToast("ok", "Your private cUSDC refund has been returned to your wallet!");
+    } catch (err) {
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
   };
 
   const handleCloseSale = async () => {
-    if (!walletClient || !address || !contractReady || !activeSale) return;
+    if (!contractReady || !activeSale) return;
     setBusyStep("close");
     try {
-      const hash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: ADDRESSES.saleContract as `0x${string}`,
-        abi: SEALED_BID_SALE_ABI,
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.saleContract as `0x${string}`,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
         functionName: "closeSale",
         args: [activeSale.id],
       });
-      await publicClient.waitForTransactionReceipt({ hash });
       await refreshData();
       showToast("ok", "Sale closed! Seller can now run private FHE settlement.");
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Close sale failed.");
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
   };
 
   const handleSettleSale = async () => {
-    if (!walletClient || !address || !contractReady || !activeSale) return;
+    if (!contractReady || !activeSale) return;
+    const cp = parseMicroStrict(clearingPriceInput);
+    if (cp === null || cp < activeSale.reservePrice) {
+      showToast("err", `Clearing price must be at least $${formatMicro(activeSale.reservePrice)}.`);
+      return;
+    }
+    const saleAddr = ADDRESSES.saleContract as `0x${string}`;
     setBusyStep("settle");
     try {
-      const cp = parseMicro(clearingPriceInput);
-      showToast("info", "Running homomorphic FHE settlement on encrypted bids...");
-      const hash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: ADDRESSES.saleContract as `0x${string}`,
-        abi: SEALED_BID_SALE_ABI,
-        functionName: "settleSale",
-        args: [activeSale.id, cp],
-      });
-      await publicClient.waitForTransactionReceipt({ hash });
+      if (activeSale.bidderCount <= MAX_SINGLE_TX_SETTLE) {
+        showToast("info", "Running homomorphic FHE settlement on encrypted bids...");
+        await sendAndVerifyTx({
+          contractAddress: saleAddr,
+          abi: SEALED_BID_SALE_ABI as unknown as Abi,
+          functionName: "settleSale",
+          args: [activeSale.id, cp],
+        });
+      } else {
+        showToast("info", "Starting paginated FHE settlement (>8 bidders)...");
+        await sendAndVerifyTx({
+          contractAddress: saleAddr,
+          abi: SEALED_BID_SALE_ABI as unknown as Abi,
+          functionName: "beginSettlement",
+          args: [activeSale.id, cp],
+        });
+        let settled = 0n;
+        const batchSize = 4n;
+        while (settled < activeSale.bidderCount) {
+          showToast(
+            "info",
+            `Settling encrypted batch (${String(settled)}/${String(activeSale.bidderCount)})...`
+          );
+          await sendAndVerifyTx({
+            contractAddress: saleAddr,
+            abi: SEALED_BID_SALE_ABI as unknown as Abi,
+            functionName: "settleBatch",
+            args: [activeSale.id, batchSize],
+          });
+          settled += batchSize;
+        }
+      }
       await refreshData();
       showToast("ok", "Sale settled privately! Bidders can now reveal and claim their results.");
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Settlement failed.");
+      showToast("err", formatWalletError(err));
+    } finally {
+      setBusyStep(null);
+    }
+  };
+
+  const handleContinueBatch = async () => {
+    if (!contractReady || !activeSale) return;
+    setBusyStep("settleBatch");
+    try {
+      showToast("info", "Processing next encrypted settlement batch...");
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.saleContract as `0x${string}`,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
+        functionName: "settleBatch",
+        args: [activeSale.id, 4n],
+      });
+      await refreshData();
+      showToast("ok", "Settlement batch processed!");
+    } catch (err) {
+      showToast("err", formatWalletError(err));
+    } finally {
+      setBusyStep(null);
+    }
+  };
+
+  const handleEmergencyCancel = async () => {
+    if (!contractReady || !activeSale) return;
+    setBusyStep("cancel");
+    try {
+      showToast("info", "Triggering emergency timeout cancellation...");
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.saleContract as `0x${string}`,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
+        functionName: "cancelUnsettledSale",
+        args: [activeSale.id],
+      });
+      await refreshData();
+      showToast("ok", "Sale cancelled. All bidders can now claim a 100% private cUSDC refund.");
+    } catch (err) {
+      showToast("err", formatWalletError(err));
+    } finally {
+      setBusyStep(null);
+    }
+  };
+
+  const handleWithdrawProceeds = async () => {
+    if (!contractReady || !activeSale) return;
+    setBusyStep("withdraw");
+    try {
+      const fn = activeSale.status === 4 ? "withdrawCancelledTokens" : "withdrawProceeds";
+      showToast("info", "Withdrawing encrypted proceeds & unsold tokens...");
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.saleContract as `0x${string}`,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
+        functionName: fn,
+        args: [activeSale.id],
+      });
+      await refreshData();
+      showToast("ok", "Withdrawn cleanly to seller wallet!");
+    } catch (err) {
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
   };
 
   const handleFinalizePublicTotals = async () => {
-    if (!walletClient || !address || !contractReady || !activeSale) return;
+    if (!contractReady || !activeSale) return;
     setBusyStep("finalizeTotals");
     try {
       const saleAddr = ADDRESSES.saleContract as `0x${string}`;
@@ -601,11 +798,9 @@ export default function App() {
         totalRaisedHandle,
         totalSoldHandle,
       });
-      const hash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: saleAddr,
-        abi: SEALED_BID_SALE_ABI,
+      await sendAndVerifyTx({
+        contractAddress: saleAddr,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
         functionName: "finalizePublicTotals",
         args: [
           activeSale.id,
@@ -614,11 +809,10 @@ export default function App() {
           proof.decryptionProof,
         ],
       });
-      await publicClient.waitForTransactionReceipt({ hash });
       await refreshData();
       showToast("ok", "Aggregate sale totals cryptographically verified and published on-chain!");
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Could not finalize public totals.");
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
@@ -632,7 +826,7 @@ export default function App() {
     durationMinutes: number;
     maxBidders: number;
   }) => {
-    if (!walletClient || !address || !contractReady || !ADDRESSES.saleToken) return;
+    if (!address || !contractReady || !ADDRESSES.saleToken) return;
     setBusyStep("createSale");
     try {
       const saleAddr = ADDRESSES.saleContract as `0x${string}`;
@@ -640,37 +834,31 @@ export default function App() {
       const supplyMicro = BigInt(params.supplyWhole) * TOKEN_UNIT;
       const reserveMicro = BigInt(Math.round(params.reservePriceUsd * 1_000_000));
       const capMicro = BigInt(Math.round(params.maxBidUsd * 1_000_000));
-      const now = BigInt(Math.floor(Date.now() / 1000));
-      const end = now + BigInt(params.durationMinutes * 60);
 
-      showToast("info", "Step 1/3: Minting confidential launch token supply...");
-      const mintHash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: tokenAddr,
-        abi: SALE_TOKEN_ABI,
-        functionName: "mint",
-        args: [address, supplyMicro],
+      showToast("info", "Step 1/3: Minting free testnet CBR launch tokens (faucetMint)...");
+      await sendAndVerifyTx({
+        contractAddress: tokenAddr,
+        abi: SALE_TOKEN_ABI as unknown as Abi,
+        functionName: "faucetMint",
+        args: [supplyMicro],
       });
-      await publicClient.waitForTransactionReceipt({ hash: mintHash });
+
+      const block = await publicClient.getBlock();
+      const chainNow = block.timestamp;
+      const end = chainNow + BigInt(params.durationMinutes * 60);
 
       showToast("info", "Step 2/3: Approving CipherBid escrow...");
-      const opHash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: tokenAddr,
-        abi: SALE_TOKEN_ABI,
+      await sendAndVerifyTx({
+        contractAddress: tokenAddr,
+        abi: SALE_TOKEN_ABI as unknown as Abi,
         functionName: "setOperator",
-        args: [saleAddr, Number(now + 86400n * 30n)],
+        args: [saleAddr, Number(chainNow + 3600n)],
       });
-      await publicClient.waitForTransactionReceipt({ hash: opHash });
 
       showToast("info", "Step 3/3: Creating sealed-bid sale on BNB Testnet...");
-      const createHash = await walletClient.writeContract({
-        account: address,
-        chain: bscTestnet,
-        address: saleAddr,
-        abi: SEALED_BID_SALE_ABI,
+      await sendAndVerifyTx({
+        contractAddress: saleAddr,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
         functionName: "createSale",
         args: [
           params.title,
@@ -678,17 +866,17 @@ export default function App() {
           supplyMicro,
           reserveMicro,
           capMicro,
-          now,
+          0n, // startTime = 0 -> on-chain block.timestamp (immune to clock skew)
           end,
           params.maxBidders,
+          0n, // bidBondWei = 0
         ],
       });
-      await publicClient.waitForTransactionReceipt({ hash: createHash });
       await refreshData();
       setActiveTab("sale");
       showToast("ok", `Launched "${params.title}"! Bidding is now open.`);
     } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "Could not launch sale.");
+      showToast("err", formatWalletError(err));
     } finally {
       setBusyStep(null);
     }
@@ -697,6 +885,13 @@ export default function App() {
   const isSeller =
     Boolean(address && activeSale) &&
     address!.toLowerCase() === activeSale!.seller.toLowerCase();
+
+  const networkBadge =
+    !address
+      ? { color: "bg-slate-400", text: "BSC Testnet (97)" }
+      : chainId === 97
+      ? { color: "bg-emerald-400", text: "BSC Testnet (97)" }
+      : { color: "bg-rose-400", text: `Wrong Network (${chainId ?? "?"})` };
 
   return (
     <div className="min-h-screen pb-20">
@@ -724,15 +919,15 @@ export default function App() {
 
           <div className="flex items-center gap-2.5">
             <span className="hidden items-center gap-1.5 rounded-full border border-slate-700/80 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 md:inline-flex">
-              <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              BSC Testnet (97)
+              <span className={`h-2 w-2 rounded-full ${networkBadge.color}`} />
+              {networkBadge.text}
             </span>
             {address ? (
               <button
                 onClick={refreshData}
                 className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:border-amber-400/50"
               >
-                <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                <span className={`h-2 w-2 rounded-full ${chainId === 97 ? "bg-emerald-400" : "bg-rose-400"}`} />
                 <span className="font-mono">{shortAddr(address)}</span>
                 <RefreshCw className="h-3.5 w-3.5 text-slate-400" />
               </button>
@@ -767,6 +962,36 @@ export default function App() {
               never peek at your bid. Everyone who qualifies pays the exact same fair price, and
               any unused funds come straight back to you privately.
             </p>
+            {contractReady && (
+              <div className="mt-4 flex flex-wrap gap-2 text-[11px]">
+                <a
+                  href={`${BSCSCAN_BASE}/address/${ADDRESSES.saleContract}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-950/60 px-2.5 py-1 font-mono text-slate-300 hover:border-amber-400/50 hover:text-amber-200"
+                >
+                  Sale: {shortAddr(ADDRESSES.saleContract)} <ExternalLink className="h-3 w-3" />
+                </a>
+                {ADDRESSES.saleToken && (
+                  <a
+                    href={`${BSCSCAN_BASE}/address/${ADDRESSES.saleToken}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-950/60 px-2.5 py-1 font-mono text-slate-300 hover:border-amber-400/50 hover:text-amber-200"
+                  >
+                    CBR: {shortAddr(ADDRESSES.saleToken)} <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+                <a
+                  href={`${BSCSCAN_BASE}/address/${ADDRESSES.cUsdcMock}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-950/60 px-2.5 py-1 font-mono text-slate-300 hover:border-emerald-400/50 hover:text-emerald-200"
+                >
+                  cUSDC: {shortAddr(ADDRESSES.cUsdcMock)} <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+            )}
           </div>
         </section>
 
@@ -789,12 +1014,24 @@ export default function App() {
               ) : (
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-300" />
               )}
-              <span>{toast.text}</span>
+              <span>
+                {toast.text}
+                {toast.text.includes("bnbchain.org/en/testnet-faucet") && (
+                  <>
+                    {" "}
+                    <a
+                      href={BNB_FAUCET_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline hover:text-white"
+                    >
+                      Open BNB Faucet
+                    </a>
+                  </>
+                )}
+              </span>
             </div>
-            <button
-              onClick={() => setToast(null)}
-              className="text-slate-400 hover:text-white"
-            >
+            <button onClick={() => setToast(null)} className="text-slate-400 hover:text-white">
               Dismiss
             </button>
           </div>
@@ -805,6 +1042,7 @@ export default function App() {
           address={address}
           chainId={chainId}
           usdcBalance={usdcBalance}
+          hasCUsdcHandle={hasCUsdcHandle}
           cUsdcBalanceClear={cUsdcBalanceClear}
           busyStep={busyStep}
           onConnect={connectWallet}
@@ -857,9 +1095,7 @@ export default function App() {
                     <p className="mt-2 text-sm text-slate-400">
                       You can already mint free <span className="font-mono text-slate-200">USDCMock</span> and
                       shield into live <span className="font-mono text-emerald-300">cUSDCMock</span> on
-                      BNB Smart Chain Testnet above. Once <span className="font-mono text-slate-200">npm run deploy:bscTestnet</span> runs,
-                      the active sealed-bid sales appear right here automatically. Meanwhile, try
-                      the interactive FHE walkthrough below!
+                      BNB Smart Chain Testnet above. Meanwhile, try the interactive FHE walkthrough!
                     </p>
                   </div>
                   <button
@@ -874,7 +1110,6 @@ export default function App() {
               <div className="grid gap-6 lg:grid-cols-12">
                 {/* Left Column: Sale Overview + Submit Sealed Bid */}
                 <div className="space-y-6 lg:col-span-7">
-                  {/* Sale Header Card */}
                   <div className="glass-card rounded-2xl p-6">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div>
@@ -888,7 +1123,7 @@ export default function App() {
                         <a
                           href={`${BSCSCAN_BASE}/address/${ADDRESSES.saleContract}`}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="mt-1 inline-flex items-center gap-1 font-mono text-xs text-slate-400 hover:text-amber-300"
                         >
                           Contract {shortAddr(ADDRESSES.saleContract)}
@@ -955,6 +1190,45 @@ export default function App() {
                         </span>
                       </div>
                     )}
+
+                    {activeSale.status === 3 && !activeSale.publicTotalsEnabled && (
+                      <div className="mt-4 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+                        Aggregate totals kept private (k-anonymity protection requires ≥ 3 bidders so individual fills cannot be deduced).
+                      </div>
+                    )}
+
+                    {/* Permissionless Close / Continue Settlement / Emergency Cancel actions */}
+                    {address && chainId === 97 && (canCloseSale || activeSale.status === 2 || canEmergencyCancel) && (
+                      <div className="mt-4 flex flex-wrap gap-2 border-t border-slate-800 pt-4">
+                        {canCloseSale && (
+                          <button
+                            onClick={handleCloseSale}
+                            disabled={busyStep !== null}
+                            className="rounded-xl border border-amber-400/40 bg-amber-400/10 px-4 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-400/20 disabled:opacity-50"
+                          >
+                            {busyStep === "close" ? "Closing..." : "Close Bidding Window"}
+                          </button>
+                        )}
+                        {activeSale.status === 2 && (
+                          <button
+                            onClick={handleContinueBatch}
+                            disabled={busyStep !== null}
+                            className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+                          >
+                            Continue Settlement ({String(activeSale.settledCount)}/{String(activeSale.bidderCount)})
+                          </button>
+                        )}
+                        {canEmergencyCancel && (
+                          <button
+                            onClick={handleEmergencyCancel}
+                            disabled={busyStep !== null}
+                            className="rounded-xl border border-rose-400/40 bg-rose-500/10 px-4 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            Emergency Cancel &amp; Unlock Refunds
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* Submit Sealed Bid Form */}
@@ -982,7 +1256,7 @@ export default function App() {
                             <input
                               type="number"
                               step="0.01"
-                              min="1"
+                              min="0.01"
                               value={bidAmountInput}
                               onChange={(e) => setBidAmountInput(e.target.value)}
                               className="w-full rounded-xl border border-slate-700 bg-slate-950/75 py-2.5 pl-7 pr-3.5 font-mono text-sm text-white outline-none focus:border-emerald-400"
@@ -992,6 +1266,12 @@ export default function App() {
                           {activeSale.maxBidPerWallet > 0n && (
                             <p className="mt-1 text-[11px] text-slate-500">
                               Anti-whale cap: ${formatMicro(activeSale.maxBidPerWallet)} per wallet
+                            </p>
+                          )}
+                          {exceedsWalletCap && (
+                            <p className="mt-1 flex items-center gap-1 text-[11px] text-amber-300">
+                              <AlertTriangle className="h-3 w-3 shrink-0" />
+                              Will be confidentially capped at ${formatMicro(activeSale.maxBidPerWallet)} on-chain.
                             </p>
                           )}
                         </div>
@@ -1027,6 +1307,8 @@ export default function App() {
                           !address ||
                           chainId !== 97 ||
                           activeSale.status !== 0 ||
+                          saleWindowEnded ||
+                          saleNotStarted ||
                           Boolean(myBidHandles?.exists) ||
                           busyStep !== null
                         }
@@ -1040,7 +1322,11 @@ export default function App() {
                         {myBidHandles?.exists
                           ? "Sealed Bid Already Submitted"
                           : activeSale.status !== 0
-                          ? "Bidding Window Closed"
+                          ? STATUS_LABELS[activeSale.status] ?? "Bidding Closed"
+                          : saleWindowEnded
+                          ? "Bidding Ended — Awaiting Close"
+                          : saleNotStarted
+                          ? "Sale Not Open Yet"
                           : "Encrypt & Submit Sealed Bid"}
                       </button>
                     </form>
@@ -1116,19 +1402,45 @@ export default function App() {
                         </button>
 
                         {activeSale.status === 3 && (
+                          <div className="space-y-2">
+                            <button
+                              onClick={handleClaim}
+                              disabled={
+                                (myBidHandles.tokensClaimed && myBidHandles.refundClaimed) ||
+                                busyStep !== null
+                              }
+                              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              {busyStep === "claim" ? (
+                                <Loader2 className="h-4 w-4 animate-spin" />
+                              ) : (
+                                <Gift className="h-4 w-4" />
+                              )}
+                              {myBidHandles.tokensClaimed && myBidHandles.refundClaimed
+                                ? "Tokens & Refund Claimed"
+                                : "Claim My Tokens & Private Refund"}
+                            </button>
+                            {!myBidHandles.refundClaimed && (
+                              <button
+                                onClick={handleClaimRefundOnly}
+                                disabled={busyStep !== null}
+                                className="w-full rounded-xl border border-slate-700 bg-slate-900/70 px-3 py-2 text-[11px] font-medium text-slate-300 hover:border-emerald-400/40 hover:text-emerald-200 disabled:opacity-45"
+                              >
+                                Claim cUSDC Refund Only (Isolated)
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {activeSale.status === 4 && (
                           <button
-                            onClick={handleClaim}
-                            disabled={myBidHandles.claimed || busyStep !== null}
+                            onClick={handleClaimRefundOnly}
+                            disabled={myBidHandles.refundClaimed || busyStep !== null}
                             className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
                           >
-                            {busyStep === "claim" ? (
-                              <Loader2 className="h-4 w-4 animate-spin" />
-                            ) : (
-                              <Gift className="h-4 w-4" />
-                            )}
-                            {myBidHandles.claimed
-                              ? "Tokens & Refund Claimed"
-                              : "Claim My Tokens & Private Refund"}
+                            {myBidHandles.refundClaimed
+                              ? "100% Refund Claimed"
+                              : "Claim 100% Private cUSDC Refund"}
                           </button>
                         )}
                       </div>
@@ -1143,20 +1455,10 @@ export default function App() {
                         Seller Settlement Controls
                       </div>
                       <p className="mt-1 text-xs text-slate-400">
-                        Close the sale after the countdown ends, then run private FHE settlement.
+                        Manage settlement, KMS aggregate publishing, and confidential proceeds withdrawal.
                       </p>
 
                       <div className="mt-4 space-y-3">
-                        {activeSale.status === 0 && (
-                          <button
-                            onClick={handleCloseSale}
-                            disabled={busyStep !== null}
-                            className="w-full rounded-xl border border-amber-400/40 bg-amber-400/10 px-4 py-2.5 text-xs font-semibold text-amber-200 hover:bg-amber-400/20"
-                          >
-                            Close Bidding Window
-                          </button>
-                        )}
-
                         {activeSale.status === 1 && (
                           <div className="space-y-2.5">
                             <label className="block text-xs text-slate-300">
@@ -1172,21 +1474,46 @@ export default function App() {
                             <button
                               onClick={handleSettleSale}
                               disabled={busyStep !== null}
-                              className="w-full rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+                              className="w-full rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
                             >
-                              Run Private FHE Settlement
+                              {busyStep === "settle"
+                                ? "Settling..."
+                                : activeSale.bidderCount > MAX_SINGLE_TX_SETTLE
+                                ? "Run Paginated FHE Settlement"
+                                : "Run Private FHE Settlement"}
                             </button>
                           </div>
                         )}
 
-                        {activeSale.status === 3 && !activeSale.publicTotalsFinalized && (
-                          <button
-                            onClick={handleFinalizePublicTotals}
-                            disabled={busyStep !== null}
-                            className="w-full rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
-                          >
-                            Publish Verified Aggregate Totals (KMS)
-                          </button>
+                        {activeSale.status === 3 &&
+                          activeSale.publicTotalsEnabled &&
+                          !activeSale.publicTotalsFinalized && (
+                            <button
+                              onClick={handleFinalizePublicTotals}
+                              disabled={busyStep !== null}
+                              className="w-full rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                            >
+                              Publish Verified Aggregate Totals (KMS)
+                            </button>
+                          )}
+
+                        {(activeSale.status === 3 || activeSale.status === 4) &&
+                          !activeSale.proceedsWithdrawn && (
+                            <button
+                              onClick={handleWithdrawProceeds}
+                              disabled={busyStep !== null}
+                              className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                            >
+                              {activeSale.status === 4
+                                ? "Withdraw Escrowed CBR Tokens"
+                                : "Withdraw Private Proceeds & Unsold Tokens"}
+                            </button>
+                          )}
+
+                        {activeSale.proceedsWithdrawn && (
+                          <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-center text-xs text-emerald-300">
+                            Seller proceeds &amp; unsold tokens withdrawn.
+                          </div>
                         )}
                       </div>
                     </div>
@@ -1199,15 +1526,12 @@ export default function App() {
               </div>
             )}
 
-            {/* Show Interactive Walkthrough directly below when contract isn't deployed yet */}
             {!contractReady && <InteractiveSandbox />}
           </div>
         )}
 
-        {/* TAB 2: INTERACTIVE WALKTHROUGH */}
         {activeTab === "sandbox" && <InteractiveSandbox />}
 
-        {/* TAB 3: CREATE SALE */}
         {activeTab === "create" && (
           <CreateSalePanel
             connected={Boolean(address && chainId === 97)}
@@ -1217,11 +1541,9 @@ export default function App() {
           />
         )}
 
-        {/* TAB 4: CONFIDENTIALITY MATRIX */}
         {activeTab === "privacy" && <ConfidentialityMatrix />}
       </main>
 
-      {/* Footer */}
       <footer className="mx-auto mt-16 max-w-6xl border-t border-slate-800/80 px-4 pt-6 text-xs text-slate-500 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">

@@ -1,10 +1,10 @@
 {
   "chainId": 97,
-  "deployedAt": "2026-12-20T07:20:05.093Z",
+  "deployedAt": "2026-12-20T09:25:45.060Z",
   "deployer": "0x4b74ebcaf8d55b39aa3d5acedc26bf401a2cb0fe",
   "usdcMock": "0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC",
   "cUsdcMock": "0xbD875FBC6048461f703691793049Da082CeF9e78",
-  "saleToken": "0xce2fb5f9bfc7ca697194b6128e7032e9590b223a",
-  "saleContract": "0x7c9257cc92d36b1cc51866d7a1d336148ff85fd3",
+  "saleToken": "0x2e5e970b1f7626c4f9ef10a63f4ac415cc81c560",
+  "saleContract": "0x353f68169f4d2f78b441cfa6dea35248a3e71bb2",
   "genesisSaleId": 0
 }

@@ -20,9 +20,17 @@ export function InteractiveSandbox() {
   const [clearingPrice, setClearingPrice] = useState(1.0);
   const [bidders, setBidders] = useState<SimBidder[]>(DEFAULT_BIDDERS);
   const [settled, setSettled] = useState(false);
-  const [revealedBidder, setRevealedBidder] = useState<string | null>(null);
+  const [revealedBidders, setRevealedBidders] = useState<Set<string>>(() => new Set());
 
-  // Mirror the exact on-chain FHE settlement algorithm
+  const toggleReveal = (name: string) => {
+    setRevealedBidders((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
   let remaining = supply;
   const results = bidders.map((b) => {
     const qualifies = b.maxPrice >= clearingPrice;
@@ -52,9 +60,9 @@ export function InteractiveSandbox() {
             See How a Sealed-Bid Sale Works Under the Hood
           </h2>
           <p className="mt-1 max-w-2xl text-sm text-slate-400">
-            Try adjusting the token supply or final clearing price below. Watch how Zama FHE
-            computes every allocation and refund on encrypted numbers—so no bidder ever sees
-            anyone else&apos;s bid.
+            Adjust the token supply or final clearing price below. Every bidder&apos;s secret
+            deposit and max price stay masked until you sign as that specific bidder to reveal
+            only their own result.
           </p>
         </div>
 
@@ -64,7 +72,7 @@ export function InteractiveSandbox() {
             setClearingPrice(1.0);
             setBidders(DEFAULT_BIDDERS);
             setSettled(false);
-            setRevealedBidder(null);
+            setRevealedBidders(new Set());
           }}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
         >
@@ -115,7 +123,7 @@ export function InteractiveSandbox() {
             className="mt-2 w-full accent-amber-400"
           />
           <p className="mt-1 text-[11px] text-slate-500">
-            Bids with a max price below this automatically get a 100% private refund.
+            Bids below this automatically receive a 100% private refund.
           </p>
         </div>
 
@@ -133,7 +141,7 @@ export function InteractiveSandbox() {
       {/* Bidder Cards */}
       <div className="mt-5 grid gap-4 md:grid-cols-3">
         {results.map((r) => {
-          const isRevealed = revealedBidder === r.name;
+          const isRevealed = revealedBidders.has(r.name);
           return (
             <div
               key={r.name}
@@ -151,55 +159,57 @@ export function InteractiveSandbox() {
                 </div>
                 <div className="flex items-center justify-between px-1">
                   <span className="text-slate-400">Secret Deposit</span>
-                  <span className="font-mono text-slate-200">${r.deposit.toLocaleString()}</span>
+                  <span className="font-mono text-slate-200">
+                    {isRevealed ? `$${r.deposit.toLocaleString()}` : "••••••"}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between px-1">
                   <span className="text-slate-400">Secret Max Price</span>
-                  <span className="font-mono text-slate-200">${r.maxPrice.toFixed(2)} / token</span>
+                  <span className="font-mono text-slate-200">
+                    {isRevealed ? `$${r.maxPrice.toFixed(2)} / token` : "••••"}
+                  </span>
                 </div>
               </div>
 
-              {settled && (
-                <div className="mt-4 border-t border-slate-800 pt-3">
-                  {!isRevealed ? (
-                    <button
-                      onClick={() => setRevealedBidder(r.name)}
-                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
-                    >
-                      <Lock className="h-3.5 w-3.5" />
-                      Sign as {r.name} to Reveal Result
-                    </button>
-                  ) : (
-                    <div className="space-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.07] p-3 text-xs">
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-300">Tokens Won</span>
-                        <span className="font-mono font-bold text-white">
-                          {r.allocated.toLocaleString()} CBR
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-300">Amount Spent</span>
-                        <span className="font-mono text-slate-200">
-                          ${r.actualCost.toLocaleString(undefined, { minimumFractionDigits: 2 })}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-300">Private Refund</span>
-                        <span className="font-mono font-semibold text-emerald-300">
-                          ${r.refund.toLocaleString(undefined, { minimumFractionDigits: 2 })} cUSDC
-                        </span>
-                      </div>
-                      <p className="pt-1 text-[11px] text-slate-400">
-                        {!r.qualifies
-                          ? "Max price was below the clearing price → 100% refunded privately."
-                          : r.refund > 0
-                          ? "Supply cap hit → partial fill + exact unused balance refunded privately."
-                          : "Full fill at the fair clearing price!"}
-                      </p>
+              <div className="mt-4 border-t border-slate-800 pt-3">
+                <button
+                  onClick={() => toggleReveal(r.name)}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  {isRevealed ? `Hide ${r.name}'s View` : `Sign as ${r.name} to Reveal`}
+                </button>
+
+                {settled && isRevealed && (
+                  <div className="mt-3 space-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.07] p-3 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-300">Tokens Won</span>
+                      <span className="font-mono font-bold text-white">
+                        {r.allocated.toLocaleString()} CBR
+                      </span>
                     </div>
-                  )}
-                </div>
-              )}
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-300">Amount Spent</span>
+                      <span className="font-mono text-slate-200">
+                        ${r.actualCost.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-300">Private Refund</span>
+                      <span className="font-mono font-semibold text-emerald-300">
+                        ${r.refund.toLocaleString(undefined, { minimumFractionDigits: 2 })} cUSDC
+                      </span>
+                    </div>
+                    <p className="pt-1 text-[11px] text-slate-400">
+                      {!r.qualifies
+                        ? "Max price was below the clearing price → 100% refunded privately."
+                        : r.refund > 0
+                        ? "Supply cap hit → partial fill + exact unused balance refunded privately."
+                        : "Full fill at the fair clearing price!"}
+                    </p>
+                  </div>
+                )}
+              </div>
             </div>
           );
         })}
@@ -213,12 +223,12 @@ export function InteractiveSandbox() {
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-sm font-semibold text-white">
-                  Public Sale Summary (Verified by Zama KMS)
+                  Public Sale Summary (Verified by Zama KMS — 3+ Bidders k-Anonymity)
                 </span>
                 <PrivacyBadge mode="aggregate" />
               </div>
               <p className="text-xs text-slate-400">
-                Only the final totals are published—individual bids stay private forever.
+                Only published when at least 3 bidders participated—individual bids stay private forever.
               </p>
             </div>
           </div>

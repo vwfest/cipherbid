@@ -30,12 +30,17 @@ export function CreateSalePanel({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const reserve = Math.max(0.01, Number(reservePriceUsd) || 0.5);
+    const rawCap = Math.max(0, Number(maxBidUsd) || 0);
+    const safeCap = rawCap > 0 && rawCap < reserve ? reserve : rawCap;
+    const clampedDuration = Math.min(43200, Math.max(2, Math.floor(Number(durationMinutes) || 5)));
+
     await onCreateSale({
-      title: title.trim() || "Sealed-Bid Token Sale",
-      supplyWhole: Math.max(1, Math.floor(Number(supplyWhole) || 1000)),
-      reservePriceUsd: Math.max(0.01, Number(reservePriceUsd) || 0.5),
-      maxBidUsd: Math.max(0, Number(maxBidUsd) || 0),
-      durationMinutes: Math.max(2, Math.floor(Number(durationMinutes) || 5)),
+      title: (title.trim() || "Sealed-Bid Token Sale").slice(0, 128),
+      supplyWhole: Math.min(1_000_000, Math.max(1, Math.floor(Number(supplyWhole) || 1000))),
+      reservePriceUsd: reserve,
+      maxBidUsd: safeCap,
+      durationMinutes: clampedDuration,
       maxBidders: Math.min(64, Math.max(1, Math.floor(Number(maxBidders) || 16))),
     });
   };
@@ -46,9 +51,9 @@ export function CreateSalePanel({
         <div>
           <h2 className="text-lg font-bold text-white">Launch a Fresh Sealed-Bid Sale</h2>
           <p className="mt-1 text-xs text-slate-400">
-            Built for judges &amp; founders: spin up a live 5-minute confidential sale on BNB
-            Testnet in one guided flow (mints confidential launch tokens, approves escrow, and
-            opens bidding immediately).
+            Open to any connected wallet on BNB Testnet: mints free testnet CBR via{" "}
+            <span className="font-mono text-slate-300">faucetMint</span>, approves escrow, and
+            opens sealed-bid bidding immediately.
           </p>
         </div>
         <Shield className="h-5 w-5 shrink-0 text-amber-400" />
@@ -56,9 +61,12 @@ export function CreateSalePanel({
 
       <form onSubmit={handleSubmit} className="mt-5 grid gap-4 sm:grid-cols-2">
         <div className="sm:col-span-2">
-          <label className="block text-xs font-medium text-slate-300">Sale Name</label>
+          <label className="block text-xs font-medium text-slate-300">
+            Sale Name (max 128 chars)
+          </label>
           <input
             type="text"
+            maxLength={128}
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             className="mt-1.5 w-full rounded-xl border border-slate-700 bg-slate-950/70 px-3.5 py-2.5 text-sm text-white outline-none focus:border-amber-400"
@@ -69,11 +77,12 @@ export function CreateSalePanel({
 
         <div>
           <label className="block text-xs font-medium text-slate-300">
-            Tokens Available (CBR)
+            Tokens Available (CBR, max 1,000,000)
           </label>
           <input
             type="number"
             min={1}
+            max={1000000}
             value={supplyWhole}
             onChange={(e) => setSupplyWhole(e.target.value)}
             className="mt-1.5 w-full rounded-xl border border-slate-700 bg-slate-950/70 px-3.5 py-2.5 font-mono text-sm text-white outline-none focus:border-amber-400"
@@ -115,7 +124,7 @@ export function CreateSalePanel({
             <input
               type="number"
               min={2}
-              max={10080}
+              max={43200}
               value={durationMinutes}
               onChange={(e) => setDurationMinutes(e.target.value)}
               className="mt-1.5 w-full rounded-xl border border-slate-700 bg-slate-950/70 px-3.5 py-2.5 font-mono text-sm text-white outline-none focus:border-amber-400"
@@ -150,8 +159,8 @@ export function CreateSalePanel({
             {!contractReady
               ? "Deploy Sale Contract to BSC Testnet First"
               : !connected
-              ? "Connect Wallet to Launch Sale"
-              : "Mint Supply & Launch Confidential Sale"}
+              ? "Connect Wallet on BSC Testnet to Launch"
+              : "Mint Free Test Supply & Launch Confidential Sale"}
           </button>
         </div>
       </form>

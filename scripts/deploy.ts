@@ -15,7 +15,7 @@ async function main() {
   const liveGasPrice = await publicClient.getGasPrice();
   const gasPrice = liveGasPrice < 100_000_000n ? 100_000_000n : liveGasPrice;
 
-  console.log("Deploying CipherBid to chainId:", chainId);
+  console.log("Deploying hardened CipherBid to chainId:", chainId);
   console.log("Deployer:", deployer.account.address);
   console.log("Start balance (tBNB):", Number(startBal) / 1e18);
   console.log("Using legacy gasPrice (gwei):", Number(gasPrice) / 1e9);
@@ -26,7 +26,7 @@ async function main() {
     throw new Error("Set CUSDC_ADDRESS or run on --network bscTestnet");
   }
 
-  // 1. Deploy ConfidentialSaleToken (CBR — 6 decimals)
+  // 1. Deploy ConfidentialSaleToken (CBR — 6 decimals, with supply cap & testnet faucetMint)
   const saleToken = await viem.deployContract(
     "ConfidentialSaleToken",
     ["CipherBid Launch Token", "CBR", deployer.account.address],
@@ -34,7 +34,7 @@ async function main() {
   );
   console.log("ConfidentialSaleToken deployed at:", saleToken.address);
 
-  // 2. Deploy ConfidentialSealedBidSale wired to live BSC Testnet cUSDCMock
+  // 2. Deploy hardened ConfidentialSealedBidSale wired to live BSC Testnet cUSDCMock
   const saleContract = await viem.deployContract(
     "ConfidentialSealedBidSale",
     [paymentTokenAddress as `0x${string}`],
@@ -42,17 +42,18 @@ async function main() {
   );
   console.log("ConfidentialSealedBidSale deployed at:", saleContract.address);
 
-  // 3. Mint initial demo supply (100,000 CBR) and create a 7-day active Genesis Sale
+  // 3. Mint initial demo supply (100,000 CBR), create 7-day Genesis Sale #0, then revoke operator
   const supply = 100_000n * 1_000_000n;
   const mintHash = await saleToken.write.mint([deployer.account.address, supply], { gasPrice });
   await publicClient.waitForTransactionReceipt({ hash: mintHash });
   console.log("Minted 100,000 CBR tx:", mintHash);
 
-  const now = BigInt(Math.floor(Date.now() / 1000));
-  const opUntil = Number(now + 86400n * 30n);
+  const block = await publicClient.getBlock();
+  const now = block.timestamp;
+  const opUntil = Number(now + 3600n); // short-lived approval
   const opHash = await saleToken.write.setOperator([saleContract.address, opUntil], { gasPrice });
   await publicClient.waitForTransactionReceipt({ hash: opHash });
-  console.log("Approved operator tx:", opHash);
+  console.log("Approved temporary operator tx:", opHash);
 
   const createHash = await saleContract.write.createSale(
     [
@@ -61,14 +62,20 @@ async function main() {
       supply,
       500_000n,
       10_000n * 1_000_000n,
-      now,
+      0n, // startTime = 0 -> defaults to block.timestamp
       now + 86400n * 7n,
       64,
+      0n, // bidBondWei = 0 (frictionless testnet demo)
     ],
     { gasPrice }
   );
   await publicClient.waitForTransactionReceipt({ hash: createHash });
   console.log("Genesis Sale #0 created tx:", createHash);
+
+  // L-3 FIX: Immediately revoke deployer operator approval after Genesis Sale #0 escrow
+  const revokeHash = await saleToken.write.setOperator([saleContract.address, 0], { gasPrice });
+  await publicClient.waitForTransactionReceipt({ hash: revokeHash });
+  console.log("Revoked deployer operator approval tx:", revokeHash);
 
   const endBal = await publicClient.getBalance({ address: deployer.account.address });
   console.log("End balance (tBNB):", Number(endBal) / 1e18);

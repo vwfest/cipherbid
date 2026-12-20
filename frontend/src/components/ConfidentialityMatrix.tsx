@@ -22,33 +22,39 @@ const MATRIX_ROWS = [
     type: "euint64 (ERC-7984)",
     mode: "encrypted" as const,
     who: "Only you (wallet signature)",
-    why: "Delivered confidentially in one click—never exposed on BscScan.",
+    why: "Delivered confidentially via ERC-7984—never exposed on BscScan.",
   },
   {
     field: "Your Actual Cost & Refund",
     type: "euint64 (ERC-7984)",
     mode: "encrypted" as const,
     who: "Only you (wallet signature)",
-    why: "Losing or partial bids receive automatic private cUSDC refunds.",
+    why: "Isolated claimRefund() ensures losing/partial bids always get private cUSDC back.",
   },
   {
     field: "Total Raised & Total Sold",
     type: "euint64 → KMS proof",
     mode: "aggregate" as const,
-    who: "Everyone (only after settlement)",
-    why: "Transparent final sale outcome verified via FHE.checkSignatures.",
+    who: "Everyone (only if ≥ 3 bidders)",
+    why: "3-bidder k-anonymity gate prevents deducing individual fills by subtraction.",
   },
   {
     field: "Sale Rules, Supply & Timer",
     type: "Plaintext",
     mode: "public" as const,
     who: "Everyone",
-    why: "Everyone can verify the rules, reserve price, and deadline upfront.",
+    why: "Everyone can verify the rules, reserve price, and 7-day emergency timeout upfront.",
   },
 ];
 
 export function ConfidentialityMatrix() {
   const contracts = [
+    ...(ADDRESSES.saleContract
+      ? [{ name: "CipherBid Sealed-Bid Sale (Live Contract)", addr: ADDRESSES.saleContract }]
+      : []),
+    ...(ADDRESSES.saleToken
+      ? [{ name: "ConfidentialSaleToken (CBR — ERC-7984)", addr: ADDRESSES.saleToken }]
+      : []),
     { name: "cUSDCMock (Live ERC-7984 Payment Token)", addr: ADDRESSES.cUsdcMock },
     { name: "USDCMock (Free Testnet Faucet Token)", addr: ADDRESSES.usdcMock },
     { name: "Zama FHEVM Executor (BSC Testnet)", addr: ZAMA_BSC_PROTOCOL.executor },
@@ -58,7 +64,6 @@ export function ConfidentialityMatrix() {
 
   return (
     <div className="space-y-6">
-      {/* Why Privacy Matters */}
       <div className="grid gap-4 md:grid-cols-2">
         <div className="rounded-2xl border border-rose-500/25 bg-rose-500/[0.04] p-5">
           <div className="flex items-center gap-2 text-sm font-semibold text-rose-300">
@@ -79,13 +84,12 @@ export function ConfidentialityMatrix() {
           </div>
           <ul className="mt-3 space-y-2 text-xs text-slate-300">
             <li>• Bids are encrypted in your browser before touching BNB Chain.</li>
-            <li>• Smart contract settles winners &amp; refunds directly on encrypted data.</li>
-            <li>• Zero front-running, zero sniping, and 100% private refunds &amp; claims.</li>
+            <li>• Randomized settlement offset + isolated refunds + 7-day emergency cancel protection.</li>
+            <li>• 3-bidder k-anonymity gate keeps small sales 100% private end-to-end.</li>
           </ul>
         </div>
       </div>
 
-      {/* Confidentiality Matrix Table */}
       <div className="glass-card overflow-hidden rounded-2xl">
         <div className="border-b border-slate-800 px-6 py-4">
           <div className="flex items-center gap-2">
@@ -127,7 +131,6 @@ export function ConfidentialityMatrix() {
         </div>
       </div>
 
-      {/* Verified BSC Testnet Infrastructure */}
       <div className="glass-card rounded-2xl p-6">
         <h3 className="text-sm font-semibold text-white">
           Verified BNB Smart Chain Testnet Contracts (Chain 97)
@@ -138,7 +141,7 @@ export function ConfidentialityMatrix() {
               key={c.name}
               href={`${BSCSCAN_BASE}/address/${c.addr}`}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/55 px-4 py-3 text-xs transition hover:border-amber-400/40"
             >
               <div>

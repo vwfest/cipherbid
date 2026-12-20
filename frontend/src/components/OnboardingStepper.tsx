@@ -7,12 +7,13 @@ import {
   Shield,
   Wallet,
 } from "lucide-react";
-import { formatMicro } from "../config/contracts";
+import { TOKEN_UNIT, formatMicro } from "../config/contracts";
 
 interface OnboardingStepperProps {
   address: `0x${string}` | null;
   chainId: number | null;
   usdcBalance: bigint;
+  hasCUsdcHandle: boolean;
   cUsdcBalanceClear: bigint | null;
   busyStep: string | null;
   onConnect: () => void;
@@ -26,6 +27,7 @@ export function OnboardingStepper({
   address,
   chainId,
   usdcBalance,
+  hasCUsdcHandle,
   cUsdcBalanceClear,
   busyStep,
   onConnect,
@@ -37,7 +39,8 @@ export function OnboardingStepper({
   const isConnected = Boolean(address);
   const isBscTestnet = chainId === 97;
   const hasUsdc = usdcBalance > 0n;
-  const hasShielded = cUsdcBalanceClear !== null && cUsdcBalanceClear > 0n;
+  const hasShielded = hasCUsdcHandle || (cUsdcBalanceClear !== null && cUsdcBalanceClear > 0n);
+  const shieldAmount = usdcBalance >= 500n * TOKEN_UNIT ? 500n * TOKEN_UNIT : usdcBalance;
 
   return (
     <section className="glass-card rounded-2xl p-5 sm:p-6">
@@ -80,7 +83,7 @@ export function OnboardingStepper({
             {isConnected && isBscTestnet
               ? "Connected to BNB Smart Chain Testnet."
               : isConnected
-              ? "Switch your wallet to BNB Testnet (Chain 97)."
+              ? `Currently on Chain ${chainId ?? "?"} — switch to BNB Testnet (97).`
               : "Connect MetaMask or any browser wallet to begin."}
           </p>
           <div className="mt-3">
@@ -129,7 +132,7 @@ export function OnboardingStepper({
           </div>
           <h3 className="text-sm font-semibold text-white">Get Free Test Dollars</h3>
           <p className="mt-1 text-xs text-slate-400">
-            Mint $1,000 in free test USDC. Current wallet balance:{" "}
+            Mint $1,000 in free test USDC. Wallet balance:{" "}
             <span className="font-mono font-medium text-slate-200">
               ${formatMicro(usdcBalance)}
             </span>
@@ -158,7 +161,11 @@ export function OnboardingStepper({
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
               Step 3
             </span>
-            <Lock className="h-4 w-4 text-emerald-400" />
+            {hasShielded ? (
+              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+            ) : (
+              <Lock className="h-4 w-4 text-emerald-400" />
+            )}
           </div>
           <h3 className="text-sm font-semibold text-white">
             Shield Into Private Dollars
@@ -169,10 +176,12 @@ export function OnboardingStepper({
               <span className="font-mono font-semibold text-emerald-300">
                 ${formatMicro(cUsdcBalanceClear)} cUSDC
               </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 text-emerald-300/90">
-                <Lock className="h-3 w-3" /> Hidden on-chain
+            ) : hasCUsdcHandle ? (
+              <span className="inline-flex items-center gap-1 text-emerald-300">
+                <Lock className="h-3 w-3" /> Shielded (encrypted)
               </span>
+            ) : (
+              <span className="text-slate-500">Not shielded yet</span>
             )}
           </p>
           <div className="mt-3 flex gap-2">
@@ -182,11 +191,11 @@ export function OnboardingStepper({
               className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
             >
               {busyStep === "shield" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              Shield $500
+              {shieldAmount > 0n ? `Shield $${formatMicro(shieldAmount, 0)}` : "Shield cUSDC"}
             </button>
             <button
               onClick={onRevealBalance}
-              disabled={!isConnected || !isBscTestnet || busyStep !== null}
+              disabled={!isConnected || !isBscTestnet || !hasCUsdcHandle || busyStep !== null}
               title="Decrypt your private cUSDC balance using a wallet signature"
               className="inline-flex items-center justify-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45"
             >

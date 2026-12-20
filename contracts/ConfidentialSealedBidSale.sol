@@ -8,60 +8,70 @@ import {IERC7984} from "./IERC7984.sol";
 
 /**
  * @title ConfidentialSealedBidSale (CipherBid)
- * @notice Production-grade Confidential Sealed-Bid Token Sale on BNB Smart Chain
+ * @notice Security-hardened Confidential Sealed-Bid Token Sale on BNB Smart Chain
  *         powered by Zama Protocol FHEVM v0.14 and ERC-7984 (cUSDCMock).
  *
- * @dev HCU-Optimized Confidentiality Model:
- *      - Every bidder's deposit (6-dec cUSDC) and maxPrice (micro-cUSDC per whole token)
- *        are encrypted client-side as euint64 handles with ZKPoK inputProof.
- *      - All settlement arithmetic uses HCU-efficient scalar euint64 operations
- *        (zero euint128 ops, zero encrypted*encrypted multiplications) so settlement
- *        stays well within Zama's per-transaction HCU depth limit on BSC Testnet.
- *      - Allocations are computed in whole tokens (desired = floor(deposit / clearingPrice))
- *        so actualCost = allocated * clearingPrice <= deposit is exact with zero rounding
- *        drift and exact dust refunds.
- *      - Supports paginated batch settlement (beginSettlement + settleBatch) as well as
- *        single-tx settleSale() for sales up to 8 bidders.
- *      - Individual bids, allocations, costs, and refunds NEVER become publicly decryptable.
- *        Only aggregate totals (totalRaised, totalSold) are marked publicly decryptable
- *        and verifiable on-chain via KMS signatures (FHE.checkSignatures).
+ * @dev Hardened Security Properties:
+ *      - C-1 (Solvent Escrow): Captures actual ERC-7984 funded handle on createSale();
+ *        rejects saleToken == paymentToken and past/stale sale windows; derives settlement
+ *        supply & unsold tokens strictly from fundedTokens (zero cross-sale drain possible).
+ *      - H-1 (Zero Fund Lock): settleBatch() is permissionless once beginSettlement() locks
+ *        clearingPrice; unsettled sales past endTime + SETTLEMENT_TIMEOUT (7d) can be
+ *        cancelled permissionlessly so bidders always recover 100% of cUSDC + bidBondWei.
+ *      - H-2 (Anti-Sybil Bond): Optional refundable native bidBondWei per bid (0 = frictionless).
+ *      - M-1 (Isolated Refunds): claimRefund() and claimTokens() are independent so a broken
+ *        or malicious saleToken can NEVER trap a bidder's cUSDC refund.
+ *      - M-2 (Fair Settlement Order): Deterministic pseudo-random settlementOffset eliminates
+ *        index-0 FIFO sniping at zero extra FHE HCU cost.
+ *      - M-3 (k-Anonymity Gate): Aggregate totals are only made publicly decryptable when
+ *        bidderCount >= 3, preventing deduction of individual bids in 1-2 bidder sales.
  */
 contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     uint64 public constant TOKEN_UNIT = 1_000_000; // 6 decimals (matches cUSDCMock & CBR)
     uint16 public constant MAX_BIDDERS_LIMIT = 64;
+    uint16 public constant MAX_SINGLE_TX_SETTLE = 8;
+    uint16 public constant MIN_BIDDERS_FOR_PUBLIC_TOTALS = 3;
     uint64 public constant MIN_DURATION = 60;
     uint64 public constant MAX_DURATION = 30 days;
+    uint64 public constant MAX_START_DRIFT = 300; // 5 min tolerance for startTime
+    uint64 public constant SETTLEMENT_TIMEOUT = 7 days;
+    uint256 public constant MAX_TITLE_BYTES = 128;
 
     enum SaleStatus {
         Open,
         Closed,
         Settling,
-        Settled
+        Settled,
+        Cancelled
     }
 
     struct SaleConfig {
         string title;
         address seller;
         address saleToken;
-        uint64 totalTokensForSale; // in 6-decimal base units (must be multiple of TOKEN_UNIT)
+        uint64 totalTokensForSale; // requested 6-decimal base units (multiple of TOKEN_UNIT)
         uint64 reservePrice;       // micro-cUSDC per 1.0 whole token
-        uint64 maxBidPerWallet;    // 0 = uncapped, else max cUSDC (6 decimals)
+        uint64 maxBidPerWallet;    // 0 = uncapped, else >= reservePrice (6-dec cUSDC)
         uint64 startTime;
         uint64 endTime;
         uint16 maxBidders;
+        uint256 bidBondWei;        // optional refundable native anti-Sybil bond (0 allowed)
         uint64 clearingPrice;      // set at settlement, >= reservePrice
+        uint32 settlementOffset;   // pseudo-random start index for fair fill order
         uint256 settledCount;      // number of bidders settled so far
         SaleStatus status;
         bool proceedsWithdrawn;
+        bool publicTotalsEnabled;  // true only when bidderCount >= 3 (k-anonymity)
         bool publicTotalsFinalized;
         uint64 clearTotalRaised;   // populated only after KMS checkSignatures (6-dec cUSDC)
         uint64 clearTotalSold;     // populated only after KMS checkSignatures (6-dec CBR)
     }
 
     struct EncryptedSaleTotals {
+        euint64 fundedTokens;      // actual ERC-7984 tokens received on createSale (6-dec)
         euint64 totalRaised;       // 6-dec cUSDC
         euint64 totalSold;         // 6-dec saleToken
-        euint64 unsoldTokens;      // 6-dec saleToken
+        euint64 unsoldTokens;      // fundedTokens - totalSold (6-dec saleToken)
         euint64 remainingWhole;    // whole tokens remaining during settlement
         euint64 totalSoldWhole;    // whole tokens sold during settlement
     }
@@ -72,8 +82,10 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         euint64 allocatedTokens;  // computed at settlement (6 decimals)
         euint64 actualCost;       // computed at settlement (6 decimals)
         euint64 refund;           // computed at settlement: deposit - actualCost (6 decimals)
+        uint256 bondPaidWei;      // refundable native bond paid on submitBid
         bool exists;
-        bool claimed;
+        bool tokensClaimed;
+        bool refundClaimed;
     }
 
     IERC7984 public immutable paymentToken;
@@ -95,23 +107,36 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         uint64 maxBidPerWallet,
         uint64 startTime,
         uint64 endTime,
-        uint16 maxBidders
+        uint16 maxBidders,
+        uint256 bidBondWei
     );
     event SealedBidSubmitted(uint256 indexed saleId, address indexed bidder, uint256 bidderIndex);
     event SaleClosed(uint256 indexed saleId, uint256 bidderCount);
+    event SettlementStarted(uint256 indexed saleId, uint64 clearingPrice, uint32 settlementOffset);
     event SettlementBatchProcessed(uint256 indexed saleId, uint256 settledSoFar, uint256 totalBidders);
-    event SaleSettled(uint256 indexed saleId, uint64 clearingPrice, uint256 bidderCount);
+    event SaleSettled(
+        uint256 indexed saleId,
+        uint64 clearingPrice,
+        uint256 bidderCount,
+        bool publicTotalsEnabled
+    );
+    event SaleCancelled(uint256 indexed saleId, address indexed triggeredBy);
     event PublicTotalsFinalized(
         uint256 indexed saleId,
         uint64 clearTotalRaised,
         uint64 clearTotalSold
     );
-    event AllocationClaimed(uint256 indexed saleId, address indexed bidder);
+    event RefundClaimed(uint256 indexed saleId, address indexed bidder);
+    event TokensClaimed(uint256 indexed saleId, address indexed bidder);
+    event AllocationClaimed(uint256 indexed saleId, address indexed bidder, bool tokensDelivered);
     event SellerProceedsWithdrawn(uint256 indexed saleId, address indexed seller);
+    event CancelledTokensWithdrawn(uint256 indexed saleId, address indexed seller);
 
     error InvalidPaymentToken();
     error InvalidSaleId(uint256 saleId);
     error InvalidSaleParams();
+    error InvalidBidBond(uint256 sent, uint256 required);
+    error BondTransferFailed();
     error SaleNotOpen(uint256 saleId);
     error SaleNotStarted(uint256 saleId);
     error SaleAlreadyEnded(uint256 saleId);
@@ -119,13 +144,21 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     error SaleNotClosed(uint256 saleId);
     error SaleNotSettling(uint256 saleId);
     error SaleNotSettled(uint256 saleId);
+    error SaleNotCancelled(uint256 saleId);
+    error SaleNotClaimableForRefund(uint256 saleId);
+    error SettlementTimeoutNotReached(uint256 saleId, uint64 unlockTime);
+    error CannotCancelSale(uint256 saleId);
+    error UsePaginatedSettlement(uint256 bidderCount, uint16 maxSingleTx);
     error NotSeller(address caller);
     error MaxBiddersReached(uint256 saleId);
     error BidAlreadySubmitted(uint256 saleId, address bidder);
     error NoBidFound(uint256 saleId, address bidder);
+    error RefundAlreadyClaimed(uint256 saleId, address bidder);
+    error TokensAlreadyClaimed(uint256 saleId, address bidder);
     error AlreadyClaimed(uint256 saleId, address bidder);
     error ProceedsAlreadyWithdrawn(uint256 saleId);
     error ClearingPriceBelowReserve(uint64 clearingPrice, uint64 reservePrice);
+    error PublicTotalsDisabled(uint256 saleId);
     error PublicTotalsAlreadyFinalized(uint256 saleId);
     error OperatorNotApproved(address holder, address operator);
 
@@ -138,6 +171,12 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     // Sale Creation (Multi-Sale Factory)
     // -------------------------------------------------------------------------
 
+    /**
+     * @notice Creates a new Confidential Sealed-Bid Token Sale and escrows the actual
+     *         ERC-7984 confidential launch tokens received from the seller.
+     * @param  startTime Pass 0 to default to block.timestamp, or a timestamp within
+     *         [block.timestamp - 300, endTime - MIN_DURATION].
+     */
     function createSale(
         string calldata title,
         address saleToken,
@@ -146,17 +185,28 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         uint64 maxBidPerWallet,
         uint64 startTime,
         uint64 endTime,
-        uint16 maxBidders
+        uint16 maxBidders,
+        uint256 bidBondWei
     ) external nonReentrant returns (uint256 saleId) {
+        uint64 resolvedStart = startTime == 0 ? uint64(block.timestamp) : startTime;
+        uint64 minAllowedStart = block.timestamp > MAX_START_DRIFT
+            ? uint64(block.timestamp) - MAX_START_DRIFT
+            : 0;
+
         if (
             bytes(title).length == 0 ||
+            bytes(title).length > MAX_TITLE_BYTES ||
             saleToken == address(0) ||
+            saleToken == address(paymentToken) ||
             totalTokensForSale < TOKEN_UNIT ||
             totalTokensForSale % TOKEN_UNIT != 0 ||
             reservePrice == 0 ||
-            endTime <= startTime ||
-            endTime - startTime < MIN_DURATION ||
-            endTime - startTime > MAX_DURATION ||
+            (maxBidPerWallet != 0 && maxBidPerWallet < reservePrice) ||
+            resolvedStart < minAllowedStart ||
+            endTime <= block.timestamp ||
+            endTime <= resolvedStart ||
+            endTime - resolvedStart < MIN_DURATION ||
+            endTime - resolvedStart > MAX_DURATION ||
             maxBidders == 0 ||
             maxBidders > MAX_BIDDERS_LIMIT
         ) {
@@ -175,21 +225,32 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
             totalTokensForSale: totalTokensForSale,
             reservePrice: reservePrice,
             maxBidPerWallet: maxBidPerWallet,
-            startTime: startTime,
+            startTime: resolvedStart,
             endTime: endTime,
             maxBidders: maxBidders,
+            bidBondWei: bidBondWei,
             clearingPrice: 0,
+            settlementOffset: 0,
             settledCount: 0,
             status: SaleStatus.Open,
             proceedsWithdrawn: false,
+            publicTotalsEnabled: false,
             publicTotalsFinalized: false,
             clearTotalRaised: 0,
             clearTotalSold: 0
         });
 
+        // C-1 FIX: Capture the ACTUAL ERC-7984 transferred handle (silent-zero safe)
         euint64 encSupply = FHE.asEuint64(totalTokensForSale);
         FHE.allowTransient(encSupply, saleToken);
-        IERC7984(saleToken).confidentialTransferFrom(msg.sender, address(this), encSupply);
+        euint64 actualFunded = IERC7984(saleToken).confidentialTransferFrom(
+            msg.sender,
+            address(this),
+            encSupply
+        );
+
+        _saleTotals[saleId].fundedTokens = actualFunded;
+        FHE.allowThis(actualFunded);
 
         emit SaleCreated(
             saleId,
@@ -199,9 +260,10 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
             totalTokensForSale,
             reservePrice,
             maxBidPerWallet,
-            startTime,
+            resolvedStart,
             endTime,
-            maxBidders
+            maxBidders,
+            bidBondWei
         );
     }
 
@@ -214,11 +276,12 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         externalEuint64 encBidAmount,
         externalEuint64 encMaxPrice,
         bytes calldata inputProof
-    ) external nonReentrant {
+    ) external payable nonReentrant {
         SaleConfig storage sale = _getSaleStorage(saleId);
         if (sale.status != SaleStatus.Open) revert SaleNotOpen(saleId);
         if (block.timestamp < sale.startTime) revert SaleNotStarted(saleId);
         if (block.timestamp >= sale.endTime) revert SaleAlreadyEnded(saleId);
+        if (msg.value != sale.bidBondWei) revert InvalidBidBond(msg.value, sale.bidBondWei);
 
         SealedBid storage bid = _bids[saleId][msg.sender];
         if (bid.exists) revert BidAlreadySubmitted(saleId, msg.sender);
@@ -246,8 +309,10 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
 
         bid.deposit = actualTransferred;
         bid.maxPrice = maxPrice;
+        bid.bondPaidWei = msg.value;
         bid.exists = true;
-        bid.claimed = false;
+        bid.tokensClaimed = false;
+        bid.refundClaimed = false;
 
         // Strict ACL: only this contract and the bidder themselves
         FHE.allowThis(bid.deposit);
@@ -283,17 +348,24 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     // -------------------------------------------------------------------------
 
     /**
-     * @notice Convenience single-transaction settlement for sales with small bidder counts.
-     *         For larger sales (up to 64 bidders), use beginSettlement() + settleBatch().
+     * @notice Single-transaction settlement for small sales (<= 8 bidders).
+     *         Sales with > 8 bidders must use beginSettlement() + settleBatch().
      */
     function settleSale(uint256 saleId, uint64 clearingPrice) external nonReentrant {
+        uint256 count = _saleBidders[saleId].length;
+        if (count > MAX_SINGLE_TX_SETTLE) {
+            revert UsePaginatedSettlement(count, MAX_SINGLE_TX_SETTLE);
+        }
         _initSettlement(saleId, clearingPrice);
-        _processBatch(saleId, _saleBidders[saleId].length);
+        if (count == 0) {
+            _finalizeSettlement(saleId);
+        } else {
+            _processBatch(saleId, count);
+        }
     }
 
     /**
-     * @notice Starts paginated FHE settlement so large sales stay safely under Zama's
-     *         per-transaction HCU depth limit.
+     * @notice Seller locks clearingPrice and starts paginated FHE settlement.
      */
     function beginSettlement(uint256 saleId, uint64 clearingPrice) external nonReentrant {
         _initSettlement(saleId, clearingPrice);
@@ -303,14 +375,32 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     }
 
     /**
-     * @notice Processes the next batch of up to batchSize bidders under FHE.
+     * @notice H-1 FIX: Permissionless batch settlement once clearingPrice is locked by
+     *         beginSettlement(), so a seller cannot stall settlement mid-way.
      */
     function settleBatch(uint256 saleId, uint256 batchSize) external nonReentrant {
         SaleConfig storage sale = _getSaleStorage(saleId);
-        if (msg.sender != sale.seller) revert NotSeller(msg.sender);
         if (sale.status != SaleStatus.Settling) revert SaleNotSettling(saleId);
         if (batchSize == 0) revert InvalidSaleParams();
         _processBatch(saleId, batchSize);
+    }
+
+    /**
+     * @notice H-1 FIX: Emergency permissionless cancellation if seller fails to finish
+     *         settlement within SETTLEMENT_TIMEOUT (7 days) after endTime.
+     */
+    function cancelUnsettledSale(uint256 saleId) external nonReentrant {
+        SaleConfig storage sale = _getSaleStorage(saleId);
+        if (sale.status == SaleStatus.Settled || sale.status == SaleStatus.Cancelled) {
+            revert CannotCancelSale(saleId);
+        }
+        uint64 unlockTime = sale.endTime + SETTLEMENT_TIMEOUT;
+        if (block.timestamp <= unlockTime) {
+            revert SettlementTimeoutNotReached(saleId, unlockTime);
+        }
+
+        sale.status = SaleStatus.Cancelled;
+        emit SaleCancelled(saleId, msg.sender);
     }
 
     function _initSettlement(uint256 saleId, uint64 clearingPrice) internal {
@@ -321,13 +411,31 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
             revert ClearingPriceBelowReserve(clearingPrice, sale.reservePrice);
         }
 
+        uint256 totalBidders = _saleBidders[saleId].length;
+        uint32 offset = totalBidders > 1
+            ? uint32(
+                uint256(
+                    keccak256(
+                        abi.encodePacked(
+                            block.prevrandao,
+                            blockhash(block.number - 1),
+                            saleId,
+                            totalBidders
+                        )
+                    )
+                ) % totalBidders
+            )
+            : 0;
+
         sale.clearingPrice = clearingPrice;
+        sale.settlementOffset = offset;
         sale.settledCount = 0;
         sale.status = SaleStatus.Settling;
 
         EncryptedSaleTotals storage totals = _saleTotals[saleId];
         euint64 zero64 = FHE.asEuint64(0);
-        euint64 initialWhole = FHE.asEuint64(sale.totalTokensForSale / TOKEN_UNIT);
+        // C-1 FIX: Derive remaining supply strictly from actual encrypted fundedTokens
+        euint64 initialWhole = FHE.div(totals.fundedTokens, TOKEN_UNIT);
 
         totals.totalRaised = zero64;
         totals.totalSoldWhole = zero64;
@@ -336,6 +444,8 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         FHE.allowThis(totals.totalRaised);
         FHE.allowThis(totals.totalSoldWhole);
         FHE.allowThis(totals.remainingWhole);
+
+        emit SettlementStarted(saleId, clearingPrice, offset);
     }
 
     function _processBatch(uint256 saleId, uint256 batchSize) internal {
@@ -345,36 +455,33 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
 
         uint256 totalBidders = bidders.length;
         uint256 start = sale.settledCount;
-        uint256 end = start + batchSize;
-        if (end > totalBidders) end = totalBidders;
+        // L-2 FIX: Overflow-safe batch end calculation
+        uint256 remaining = totalBidders - start;
+        uint256 end = start + (batchSize < remaining ? batchSize : remaining);
 
         uint64 clearingPrice = sale.clearingPrice;
+        uint256 offset = sale.settlementOffset;
         euint64 zero64 = FHE.asEuint64(0);
         euint64 remainingWhole = totals.remainingWhole;
         euint64 totalRaised = totals.totalRaised;
         euint64 totalSoldWhole = totals.totalSoldWhole;
 
         for (uint256 i = start; i < end; i++) {
-            address bidderAddr = bidders[i];
+            // M-2 FIX: Fair pseudo-random offset iteration (zero extra HCU)
+            address bidderAddr = bidders[(offset + i) % totalBidders];
             SealedBid storage bid = _bids[saleId][bidderAddr];
 
-            // 1. Homomorphic price qualification: bid.maxPrice >= clearingPrice (scalar)
             ebool qualifies = FHE.ge(bid.maxPrice, clearingPrice);
             euint64 qualifiedDeposit = FHE.select(qualifies, bid.deposit, zero64);
-
-            // 2. Desired whole tokens = floor(qualifiedDeposit / clearingPrice) (scalar euint64 div!)
             euint64 desiredWhole = FHE.div(qualifiedDeposit, clearingPrice);
 
-            // 3. Cap against encrypted remaining whole-token supply
             euint64 allocatedWhole = FHE.min(desiredWhole, remainingWhole);
             remainingWhole = FHE.sub(remainingWhole, allocatedWhole);
 
-            // 4. Exact cost = allocatedWhole * clearingPrice (scalar mul, always <= deposit!)
             euint64 actualCost = FHE.mul(allocatedWhole, clearingPrice);
             euint64 refund = FHE.sub(bid.deposit, actualCost);
             euint64 allocatedTokens = FHE.mul(allocatedWhole, TOKEN_UNIT);
 
-            // 5. Store with strict bidder-only ACL
             bid.allocatedTokens = allocatedTokens;
             bid.actualCost = actualCost;
             bid.refund = refund;
@@ -386,7 +493,6 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
             FHE.allowThis(refund);
             FHE.allow(refund, bidderAddr);
 
-            // 6. Accumulate aggregate totals
             totalRaised = FHE.add(totalRaised, actualCost);
             totalSoldWhole = FHE.add(totalSoldWhole, allocatedWhole);
         }
@@ -410,9 +516,11 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     function _finalizeSettlement(uint256 saleId) internal {
         SaleConfig storage sale = _getSaleStorage(saleId);
         EncryptedSaleTotals storage totals = _saleTotals[saleId];
+        uint256 bidderCount = _saleBidders[saleId].length;
 
         euint64 totalSold = FHE.mul(totals.totalSoldWhole, TOKEN_UNIT);
-        euint64 unsoldTokens = FHE.mul(totals.remainingWhole, TOKEN_UNIT);
+        // C-1 FIX: unsoldTokens derived strictly from fundedTokens - totalSold (always <= fundedTokens)
+        euint64 unsoldTokens = FHE.sub(totals.fundedTokens, totalSold);
 
         totals.totalSold = totalSold;
         totals.unsoldTokens = unsoldTokens;
@@ -424,12 +532,16 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         FHE.allowThis(unsoldTokens);
         FHE.allow(unsoldTokens, sale.seller);
 
-        // ONLY aggregate totals become publicly decryptable — NEVER individual bids
-        FHE.makePubliclyDecryptable(totals.totalRaised);
-        FHE.makePubliclyDecryptable(totalSold);
+        // M-3 FIX: k-Anonymity gate — only publish aggregate totals when >= 3 bidders participated
+        bool enablePublic = bidderCount >= MIN_BIDDERS_FOR_PUBLIC_TOTALS;
+        sale.publicTotalsEnabled = enablePublic;
+        if (enablePublic) {
+            FHE.makePubliclyDecryptable(totals.totalRaised);
+            FHE.makePubliclyDecryptable(totalSold);
+        }
 
         sale.status = SaleStatus.Settled;
-        emit SaleSettled(saleId, sale.clearingPrice, _saleBidders[saleId].length);
+        emit SaleSettled(saleId, sale.clearingPrice, bidderCount, enablePublic);
     }
 
     function finalizePublicTotals(
@@ -440,6 +552,7 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     ) external nonReentrant {
         SaleConfig storage sale = _getSaleStorage(saleId);
         if (sale.status != SaleStatus.Settled) revert SaleNotSettled(saleId);
+        if (!sale.publicTotalsEnabled) revert PublicTotalsDisabled(saleId);
         if (sale.publicTotalsFinalized) revert PublicTotalsAlreadyFinalized(saleId);
 
         EncryptedSaleTotals storage totals = _saleTotals[saleId];
@@ -458,29 +571,97 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 4: Confidential Claim & Seller Withdrawal
+    // Phase 4: Isolated Confidential Claims & Seller Withdrawals (M-1 + H-1)
     // -------------------------------------------------------------------------
 
+    /**
+     * @notice Claims ONLY the bidder's confidential cUSDCMock refund (+ bidBondWei).
+     *         Works on BOTH Settled and Cancelled sales, completely isolated from saleToken.
+     */
+    function claimRefund(uint256 saleId) external nonReentrant {
+        SaleConfig storage sale = _getSaleStorage(saleId);
+        if (sale.status != SaleStatus.Settled && sale.status != SaleStatus.Cancelled) {
+            revert SaleNotClaimableForRefund(saleId);
+        }
+        SealedBid storage bid = _bids[saleId][msg.sender];
+        if (!bid.exists) revert NoBidFound(saleId, msg.sender);
+        if (bid.refundClaimed) revert RefundAlreadyClaimed(saleId, msg.sender);
+
+        _deliverRefund(saleId, sale, bid, msg.sender);
+    }
+
+    /**
+     * @notice Claims ONLY the bidder's confidential launch token allocation (Settled sales).
+     */
+    function claimTokens(uint256 saleId) external nonReentrant {
+        SaleConfig storage sale = _getSaleStorage(saleId);
+        if (sale.status != SaleStatus.Settled) revert SaleNotSettled(saleId);
+
+        SealedBid storage bid = _bids[saleId][msg.sender];
+        if (!bid.exists) revert NoBidFound(saleId, msg.sender);
+        if (bid.tokensClaimed) revert TokensAlreadyClaimed(saleId, msg.sender);
+
+        bid.tokensClaimed = true;
+        euint64 tokensToDeliver = bid.allocatedTokens;
+        FHE.allowTransient(tokensToDeliver, sale.saleToken);
+        IERC7984(sale.saleToken).confidentialTransfer(msg.sender, tokensToDeliver);
+
+        emit TokensClaimed(saleId, msg.sender);
+    }
+
+    /**
+     * @notice One-click convenience claim: delivers cUSDC refund (+ bond) first, then safely
+     *         attempts confidential saleToken delivery so a broken saleToken never traps refunds.
+     */
     function claim(uint256 saleId) external nonReentrant {
         SaleConfig storage sale = _getSaleStorage(saleId);
         if (sale.status != SaleStatus.Settled) revert SaleNotSettled(saleId);
 
         SealedBid storage bid = _bids[saleId][msg.sender];
         if (!bid.exists) revert NoBidFound(saleId, msg.sender);
-        if (bid.claimed) revert AlreadyClaimed(saleId, msg.sender);
+        if (bid.refundClaimed && bid.tokensClaimed) revert AlreadyClaimed(saleId, msg.sender);
 
-        bid.claimed = true;
+        if (!bid.refundClaimed) {
+            _deliverRefund(saleId, sale, bid, msg.sender);
+        }
 
-        euint64 tokensToDeliver = bid.allocatedTokens;
-        euint64 refundToDeliver = bid.refund;
+        bool tokensDelivered = false;
+        if (!bid.tokensClaimed) {
+            bid.tokensClaimed = true;
+            euint64 tokensToDeliver = bid.allocatedTokens;
+            FHE.allowTransient(tokensToDeliver, sale.saleToken);
+            try IERC7984(sale.saleToken).confidentialTransfer(msg.sender, tokensToDeliver) returns (euint64) {
+                tokensDelivered = true;
+                emit TokensClaimed(saleId, msg.sender);
+            } catch {
+                // Revert only the tokensClaimed flag so bidder keeps their cUSDC refund
+                bid.tokensClaimed = false;
+            }
+        }
 
-        FHE.allowTransient(tokensToDeliver, sale.saleToken);
-        IERC7984(sale.saleToken).confidentialTransfer(msg.sender, tokensToDeliver);
+        emit AllocationClaimed(saleId, msg.sender, tokensDelivered);
+    }
 
-        FHE.allowTransient(refundToDeliver, address(paymentToken));
-        paymentToken.confidentialTransfer(msg.sender, refundToDeliver);
+    function _deliverRefund(
+        uint256 saleId,
+        SaleConfig storage sale,
+        SealedBid storage bid,
+        address bidder
+    ) internal {
+        bid.refundClaimed = true;
+        uint256 bondToReturn = bid.bondPaidWei;
+        bid.bondPaidWei = 0;
 
-        emit AllocationClaimed(saleId, msg.sender);
+        euint64 refundHandle = sale.status == SaleStatus.Cancelled ? bid.deposit : bid.refund;
+        FHE.allowTransient(refundHandle, address(paymentToken));
+        paymentToken.confidentialTransfer(bidder, refundHandle);
+
+        if (bondToReturn > 0) {
+            (bool ok, ) = bidder.call{value: bondToReturn}("");
+            if (!ok) revert BondTransferFailed();
+        }
+
+        emit RefundClaimed(saleId, bidder);
     }
 
     function withdrawProceeds(uint256 saleId) external nonReentrant {
@@ -500,6 +681,24 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         IERC7984(sale.saleToken).confidentialTransfer(sale.seller, totals.unsoldTokens);
 
         emit SellerProceedsWithdrawn(saleId, sale.seller);
+    }
+
+    /**
+     * @notice Allows seller to recover escrowed fundedTokens after a sale is Cancelled.
+     */
+    function withdrawCancelledTokens(uint256 saleId) external nonReentrant {
+        SaleConfig storage sale = _getSaleStorage(saleId);
+        if (msg.sender != sale.seller) revert NotSeller(msg.sender);
+        if (sale.status != SaleStatus.Cancelled) revert SaleNotCancelled(saleId);
+        if (sale.proceedsWithdrawn) revert ProceedsAlreadyWithdrawn(saleId);
+
+        sale.proceedsWithdrawn = true;
+
+        euint64 funded = _saleTotals[saleId].fundedTokens;
+        FHE.allowTransient(funded, sale.saleToken);
+        IERC7984(sale.saleToken).confidentialTransfer(sale.seller, funded);
+
+        emit CancelledTokensWithdrawn(saleId, sale.seller);
     }
 
     // -------------------------------------------------------------------------
@@ -527,7 +726,8 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
 
     function hasClaimed(uint256 saleId, address bidder) external view returns (bool) {
         _validateSaleId(saleId);
-        return _bids[saleId][bidder].claimed;
+        SealedBid storage bid = _bids[saleId][bidder];
+        return bid.tokensClaimed && bid.refundClaimed;
     }
 
     function getMyBidHandles(uint256 saleId, address bidder)
@@ -540,7 +740,8 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
             euint64 actualCost,
             euint64 refund,
             bool exists,
-            bool claimed
+            bool tokensClaimed,
+            bool refundClaimed
         )
     {
         _validateSaleId(saleId);
@@ -552,7 +753,8 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
             bid.actualCost,
             bid.refund,
             bid.exists,
-            bid.claimed
+            bid.tokensClaimed,
+            bid.refundClaimed
         );
     }
 

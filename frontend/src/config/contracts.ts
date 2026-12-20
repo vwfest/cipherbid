@@ -3,6 +3,11 @@ import deployment from "./deployment.json";
 export const BSC_TESTNET_CHAIN_ID = 97;
 export const BSC_TESTNET_RPC_URL = "https://bsc-testnet-dataseed.bnbchain.org";
 export const BSCSCAN_BASE = "https://testnet.bscscan.com";
+export const BNB_FAUCET_URL = "https://www.bnbchain.org/en/testnet-faucet";
+
+export const MAX_UINT64 = 18_446_744_073_709_551_615n;
+export const SETTLEMENT_TIMEOUT_SEC = 7n * 86400n;
+export const MAX_SINGLE_TX_SETTLE = 8n;
 
 export const ADDRESSES = {
   usdcMock: (deployment.usdcMock || "0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC") as `0x${string}`,
@@ -103,6 +108,13 @@ export const CUSDC_MOCK_ABI = [
 
 export const SALE_TOKEN_ABI = [
   {
+    name: "faucetMint",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "amount", type: "uint64" }],
+    outputs: [{ name: "", type: "bytes32" }],
+  },
+  {
     name: "mint",
     type: "function",
     stateMutability: "nonpayable",
@@ -129,6 +141,10 @@ export const SALE_TOKEN_ABI = [
     inputs: [{ name: "account", type: "address" }],
     outputs: [{ name: "", type: "bytes32" }],
   },
+  { type: "error", name: "InvalidMintAmount", inputs: [{ name: "amount", type: "uint64" }] },
+  { type: "error", name: "SupplyCapExceeded", inputs: [{ name: "currentSupply", type: "uint64" }, { name: "requested", type: "uint64" }] },
+  { type: "error", name: "FaucetCapExceeded", inputs: [{ name: "requested", type: "uint64" }, { name: "maxPerCall", type: "uint64" }] },
+  { type: "error", name: "UnauthorizedMinter", inputs: [{ name: "caller", type: "address" }] },
 ] as const;
 
 export const SEALED_BID_SALE_ABI = [
@@ -158,10 +174,13 @@ export const SEALED_BID_SALE_ABI = [
           { name: "startTime", type: "uint64" },
           { name: "endTime", type: "uint64" },
           { name: "maxBidders", type: "uint16" },
+          { name: "bidBondWei", type: "uint256" },
           { name: "clearingPrice", type: "uint64" },
+          { name: "settlementOffset", type: "uint32" },
           { name: "settledCount", type: "uint256" },
           { name: "status", type: "uint8" },
           { name: "proceedsWithdrawn", type: "bool" },
+          { name: "publicTotalsEnabled", type: "bool" },
           { name: "publicTotalsFinalized", type: "bool" },
           { name: "clearTotalRaised", type: "uint64" },
           { name: "clearTotalSold", type: "uint64" },
@@ -191,7 +210,8 @@ export const SEALED_BID_SALE_ABI = [
       { name: "actualCost", type: "bytes32" },
       { name: "refund", type: "bytes32" },
       { name: "exists", type: "bool" },
-      { name: "claimed", type: "bool" },
+      { name: "tokensClaimed", type: "bool" },
+      { name: "refundClaimed", type: "bool" },
     ],
   },
   {
@@ -218,13 +238,14 @@ export const SEALED_BID_SALE_ABI = [
       { name: "startTime", type: "uint64" },
       { name: "endTime", type: "uint64" },
       { name: "maxBidders", type: "uint16" },
+      { name: "bidBondWei", type: "uint256" },
     ],
     outputs: [{ name: "saleId", type: "uint256" }],
   },
   {
     name: "submitBid",
     type: "function",
-    stateMutability: "nonpayable",
+    stateMutability: "payable",
     inputs: [
       { name: "saleId", type: "uint256" },
       { name: "encBidAmount", type: "bytes32" },
@@ -251,6 +272,33 @@ export const SEALED_BID_SALE_ABI = [
     outputs: [],
   },
   {
+    name: "beginSettlement",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "saleId", type: "uint256" },
+      { name: "clearingPrice", type: "uint64" },
+    ],
+    outputs: [],
+  },
+  {
+    name: "settleBatch",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "saleId", type: "uint256" },
+      { name: "batchSize", type: "uint256" },
+    ],
+    outputs: [],
+  },
+  {
+    name: "cancelUnsettledSale",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [],
+  },
+  {
     name: "finalizePublicTotals",
     type: "function",
     stateMutability: "nonpayable",
@@ -270,12 +318,60 @@ export const SEALED_BID_SALE_ABI = [
     outputs: [],
   },
   {
+    name: "claimRefund",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [],
+  },
+  {
+    name: "claimTokens",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [],
+  },
+  {
     name: "withdrawProceeds",
     type: "function",
     stateMutability: "nonpayable",
     inputs: [{ name: "saleId", type: "uint256" }],
     outputs: [],
   },
+  {
+    name: "withdrawCancelledTokens",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [],
+  },
+  // Custom errors for crisp human-readable decoding
+  { type: "error", name: "InvalidSaleParams", inputs: [] },
+  { type: "error", name: "InvalidBidBond", inputs: [{ name: "sent", type: "uint256" }, { name: "required", type: "uint256" }] },
+  { type: "error", name: "SaleNotOpen", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SaleNotStarted", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SaleAlreadyEnded", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SaleStillActive", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SaleNotClosed", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SaleNotSettling", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SaleNotSettled", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SaleNotCancelled", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SaleNotClaimableForRefund", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SettlementTimeoutNotReached", inputs: [{ name: "saleId", type: "uint256" }, { name: "unlockTime", type: "uint64" }] },
+  { type: "error", name: "CannotCancelSale", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "UsePaginatedSettlement", inputs: [{ name: "bidderCount", type: "uint256" }, { name: "maxSingleTx", type: "uint16" }] },
+  { type: "error", name: "NotSeller", inputs: [{ name: "caller", type: "address" }] },
+  { type: "error", name: "MaxBiddersReached", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "BidAlreadySubmitted", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
+  { type: "error", name: "NoBidFound", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
+  { type: "error", name: "RefundAlreadyClaimed", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
+  { type: "error", name: "TokensAlreadyClaimed", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
+  { type: "error", name: "AlreadyClaimed", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
+  { type: "error", name: "ProceedsAlreadyWithdrawn", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "ClearingPriceBelowReserve", inputs: [{ name: "clearingPrice", type: "uint64" }, { name: "reservePrice", type: "uint64" }] },
+  { type: "error", name: "PublicTotalsDisabled", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "PublicTotalsAlreadyFinalized", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "OperatorNotApproved", inputs: [{ name: "holder", type: "address" }, { name: "operator", type: "address" }] },
 ] as const;
 
 export function formatMicro(val: bigint, decimals = 2): string {
@@ -286,12 +382,18 @@ export function formatMicro(val: bigint, decimals = 2): string {
   return decimals > 0 ? `${wholeStr}.${fracStr}` : wholeStr;
 }
 
-export function parseMicro(input: string): bigint {
-  const cleaned = input.replace(/[^0-9.]/g, "");
-  if (!cleaned) return 0n;
-  const [wholePart, fracPart = ""] = cleaned.split(".");
+/**
+ * Strict decimal parser: rejects malformed strings like "1.2.3" or negative numbers.
+ * Returns null if invalid or exceeds uint64.
+ */
+export function parseMicroStrict(input: string): bigint | null {
+  const trimmed = input.trim();
+  if (!/^\d+(?:\.\d{1,6})?$/.test(trimmed)) return null;
+  const [wholePart, fracPart = ""] = trimmed.split(".");
   const paddedFrac = (fracPart + "000000").slice(0, 6);
-  return BigInt(wholePart || "0") * TOKEN_UNIT + BigInt(paddedFrac);
+  const val = BigInt(wholePart) * TOKEN_UNIT + BigInt(paddedFrac);
+  if (val > MAX_UINT64) return null;
+  return val;
 }
 
 export function shortAddr(addr: string): string {
@@ -302,4 +404,31 @@ export function shortAddr(addr: string): string {
 export function shortHandle(handle: string): string {
   if (!handle || /^0x0+$/.test(handle)) return "Unset";
   return `${handle.slice(0, 10)}...${handle.slice(-6)}`;
+}
+
+export function isNonZeroHandle(handle: string | null | undefined): boolean {
+  return Boolean(handle && !/^0x0+$/.test(handle));
+}
+
+export function formatWalletError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
+  if (/User rejected|User denied|ACTION_REJECTED|4001/i.test(raw)) {
+    return "Transaction cancelled in your wallet.";
+  }
+  if (/insufficient funds|gas required exceeds allowance/i.test(raw)) {
+    return "You need a little free tBNB for gas on BNB Testnet. Claim free tBNB at bnbchain.org/en/testnet-faucet.";
+  }
+  if (/BidAlreadySubmitted/i.test(raw)) return "You already submitted a sealed bid for this sale.";
+  if (/SaleAlreadyEnded/i.test(raw)) return "Bidding has ended for this sale.";
+  if (/SaleNotStarted/i.test(raw)) return "This sale has not opened yet.";
+  if (/SaleStillActive/i.test(raw)) return "This sale is still open—wait for the countdown to finish.";
+  if (/ClearingPriceBelowReserve/i.test(raw)) return "Clearing price must be at least the minimum reserve price.";
+  if (/UsePaginatedSettlement/i.test(raw)) return "This sale has more than 8 bidders—use batch settlement.";
+  if (/PublicTotalsDisabled/i.test(raw)) return "Aggregate totals stay private when fewer than 3 bidders participated (k-anonymity protection).";
+  if (/SettlementTimeoutNotReached/i.test(raw)) return "Emergency cancel unlocks 7 days after the sale ends if left unsettled.";
+  if (/OperatorNotApproved/i.test(raw)) return "Please approve the private token operator step in your wallet first.";
+  if (/FaucetCapExceeded/i.test(raw)) return "Testnet token supply is capped at 1,000,000 CBR per mint.";
+  if (/InvalidSaleParams/i.test(raw)) return "Please check your sale parameters (duration 2–43200 min, max bid >= min price, title <= 128 chars).";
+  const firstLine = raw.split("\n")[0];
+  return firstLine.length > 180 ? firstLine.slice(0, 177) + "..." : firstLine;
 }
