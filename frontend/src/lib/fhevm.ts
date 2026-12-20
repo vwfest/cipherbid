@@ -1,13 +1,46 @@
 import { signLegacyDecryptionPermit } from "@fhevm/sdk/actions/base";
-import { bscTestnet as fhevmBscTestnet } from "@fhevm/sdk/chains";
-import { createFhevmClient, initFhevmRuntime } from "@fhevm/sdk/viem";
-import type { PublicClient, WalletClient } from "viem";
+import { bscTestnet as fhevmBscTestnet, sepolia as fhevmSepolia } from "@fhevm/sdk/chains";
+import {
+  createFhevmClient,
+  initFhevmRuntime,
+  setFhevmRuntimeConfig,
+} from "@fhevm/sdk/viem";
+import {
+  createPublicClient,
+  http,
+  type PublicClient,
+  type WalletClient,
+} from "viem";
+import { sepolia } from "viem/chains";
+
+// BSC Testnet (chain 97) has no on-chain KMSGeneration contract, so @fhevm/sdk 0.14.9
+// requires the FHE public key + CRS served by the Zama testnet relayer to be verified
+// against Sepolia's KMSGeneration contract (same Zama testnet gateway/relayer).
+const SEPOLIA_KEY_VERIFICATION_RPC =
+  (import.meta.env.VITE_SEPOLIA_RPC_URL as string | undefined) ??
+  "https://ethereum-sepolia-rpc.publicnode.com";
+
+let sepoliaKeyVerificationClient: PublicClient | null = null;
+function getSepoliaKeyVerificationClient(): PublicClient {
+  if (!sepoliaKeyVerificationClient) {
+    sepoliaKeyVerificationClient = createPublicClient({
+      chain: sepolia,
+      transport: http(SEPOLIA_KEY_VERIFICATION_RPC),
+    }) as PublicClient;
+  }
+  return sepoliaKeyVerificationClient;
+}
 
 let runtimeReady: Promise<void> | null = null;
 
 async function ensureRuntime(): Promise<void> {
   if (!runtimeReady) {
-    runtimeReady = initFhevmRuntime();
+    // Must run before initFhevmRuntime()/createFhevmClient(); idempotent for identical config.
+    setFhevmRuntimeConfig({});
+    runtimeReady = initFhevmRuntime().catch((err) => {
+      runtimeReady = null;
+      throw err;
+    });
   }
   return runtimeReady;
 }
@@ -17,6 +50,12 @@ export async function getFhevmClient(publicClient: PublicClient) {
   return createFhevmClient({
     publicClient,
     chain: fhevmBscTestnet,
+    options: {
+      keyVerification: {
+        chain: fhevmSepolia,
+        client: getSepoliaKeyVerificationClient(),
+      },
+    },
   });
 }
 
