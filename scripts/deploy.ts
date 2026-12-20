@@ -11,8 +11,14 @@ async function main() {
   const publicClient = await viem.getPublicClient();
   const chainId = await publicClient.getChainId();
 
+  const startBal = await publicClient.getBalance({ address: deployer.account.address });
+  const liveGasPrice = await publicClient.getGasPrice();
+  const gasPrice = liveGasPrice < 100_000_000n ? 100_000_000n : liveGasPrice;
+
   console.log("Deploying CipherBid to chainId:", chainId);
   console.log("Deployer:", deployer.account.address);
+  console.log("Start balance (tBNB):", Number(startBal) / 1e18);
+  console.log("Using legacy gasPrice (gwei):", Number(gasPrice) / 1e9);
 
   const paymentTokenAddress =
     process.env.CUSDC_ADDRESS ?? (chainId === 97 ? BSC_TESTNET_CUSDC : "");
@@ -21,41 +27,52 @@ async function main() {
   }
 
   // 1. Deploy ConfidentialSaleToken (CBR — 6 decimals)
-  const saleToken = await viem.deployContract("ConfidentialSaleToken", [
-    "CipherBid Launch Token",
-    "CBR",
-    deployer.account.address,
-  ]);
+  const saleToken = await viem.deployContract(
+    "ConfidentialSaleToken",
+    ["CipherBid Launch Token", "CBR", deployer.account.address],
+    { gasPrice }
+  );
   console.log("ConfidentialSaleToken deployed at:", saleToken.address);
 
   // 2. Deploy ConfidentialSealedBidSale wired to live BSC Testnet cUSDCMock
-  const saleContract = await viem.deployContract("ConfidentialSealedBidSale", [
-    paymentTokenAddress as `0x${string}`,
-  ]);
+  const saleContract = await viem.deployContract(
+    "ConfidentialSealedBidSale",
+    [paymentTokenAddress as `0x${string}`],
+    { gasPrice }
+  );
   console.log("ConfidentialSealedBidSale deployed at:", saleContract.address);
 
   // 3. Mint initial demo supply (100,000 CBR) and create a 7-day active Genesis Sale
-  const supply = 100_000n * 1_000_000n; // 100,000 CBR (6 decimals)
-  const mintHash = await saleToken.write.mint([deployer.account.address, supply]);
+  const supply = 100_000n * 1_000_000n;
+  const mintHash = await saleToken.write.mint([deployer.account.address, supply], { gasPrice });
   await publicClient.waitForTransactionReceipt({ hash: mintHash });
+  console.log("Minted 100,000 CBR tx:", mintHash);
 
   const now = BigInt(Math.floor(Date.now() / 1000));
   const opUntil = Number(now + 86400n * 30n);
-  const opHash = await saleToken.write.setOperator([saleContract.address, opUntil]);
+  const opHash = await saleToken.write.setOperator([saleContract.address, opUntil], { gasPrice });
   await publicClient.waitForTransactionReceipt({ hash: opHash });
+  console.log("Approved operator tx:", opHash);
 
-  const createHash = await saleContract.write.createSale([
-    "CipherBid Genesis Sealed-Bid Sale",
-    saleToken.address,
-    supply,
-    500_000n,           // $0.50 reserve price
-    10_000n * 1_000_000n, // $10,000 max bid per wallet
-    now,
-    now + 86400n * 7n,  // 7 days open
-    64,
-  ]);
+  const createHash = await saleContract.write.createSale(
+    [
+      "CipherBid Genesis Sealed-Bid Sale",
+      saleToken.address,
+      supply,
+      500_000n,
+      10_000n * 1_000_000n,
+      now,
+      now + 86400n * 7n,
+      64,
+    ],
+    { gasPrice }
+  );
   await publicClient.waitForTransactionReceipt({ hash: createHash });
-  console.log("Genesis Sale #0 created!");
+  console.log("Genesis Sale #0 created tx:", createHash);
+
+  const endBal = await publicClient.getBalance({ address: deployer.account.address });
+  console.log("End balance (tBNB):", Number(endBal) / 1e18);
+  console.log("Total spent (tBNB):", Number(startBal - endBal) / 1e18);
 
   const manifest = {
     chainId,

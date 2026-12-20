@@ -74,6 +74,8 @@ Standard on-chain token sales expose every bid size and price in the public memp
 
 | Contract | Address |
 | --- | --- |
+| `ConfidentialSealedBidSale` (CipherBid) | [`0x7c9257cc92d36b1cc51866d7a1d336148ff85fd3`](https://testnet.bscscan.com/address/0x7c9257cc92d36b1cc51866d7a1d336148ff85fd3) |
+| `ConfidentialSaleToken` (CBR, ERC-7984) | [`0xce2fb5f9bfc7ca697194b6128e7032e9590b223a`](https://testnet.bscscan.com/address/0xce2fb5f9bfc7ca697194b6128e7032e9590b223a) |
 | `cUSDCMock` (ERC-7984 Confidential Wrapper) | `0xbD875FBC6048461f703691793049Da082CeF9e78` |
 | `USDCMock` (Mintable 6-dec Underlying ERC-20) | `0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC` |
 | Zama `BNB_ACL_HOST` | `0x9Adac873Ae2f737AF011f0778305Cff0B220ac36` |
