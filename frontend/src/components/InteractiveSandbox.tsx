@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { ArrowRight, EyeOff, Lock, Play, RotateCcw, ShieldCheck } from "lucide-react";
 import { PrivacyBadge } from "./PrivacyBadge";
 
@@ -15,9 +15,27 @@ const DEFAULT_BIDDERS: SimBidder[] = [
   { name: "Carol", deposit: 500, maxPrice: 0.75, handle: "0x91c2...4a88" },
 ];
 
+const RESERVE = 0.5;
+const TICK = 0.25;
+const TICKS = Array.from({ length: 8 }, (_, i) => RESERVE + i * TICK);
+
+function demandAt(price: number, bidders: SimBidder[]): number {
+  return bidders.reduce((sum, b) => {
+    if (b.maxPrice < price) return sum;
+    return sum + Math.floor(b.deposit / price);
+  }, 0);
+}
+
+function discoverClearing(supply: number, bidders: SimBidder[]): number {
+  let clearing = RESERVE;
+  for (const tick of TICKS) {
+    if (demandAt(tick, bidders) >= supply) clearing = tick;
+  }
+  return clearing;
+}
+
 export function InteractiveSandbox() {
   const [supply, setSupply] = useState(1200);
-  const [clearingPrice, setClearingPrice] = useState(1.0);
   const [bidders, setBidders] = useState<SimBidder[]>(DEFAULT_BIDDERS);
   const [settled, setSettled] = useState(false);
   const [revealedBidders, setRevealedBidders] = useState<Set<string>>(() => new Set());
@@ -30,6 +48,8 @@ export function InteractiveSandbox() {
       return next;
     });
   };
+
+  const clearingPrice = useMemo(() => discoverClearing(supply, bidders), [supply, bidders]);
 
   let remaining = supply;
   const results = bidders.map((b) => {
@@ -57,19 +77,19 @@ export function InteractiveSandbox() {
             <span className="text-xs text-slate-400">No wallet needed</span>
           </div>
           <h2 className="mt-2 text-xl font-bold text-white">
-            See How a Sealed-Bid Sale Works Under the Hood
+            See How Trustless FHE Clearing Works Under the Hood
           </h2>
           <p className="mt-1 max-w-2xl text-sm text-slate-400">
-            Adjust the token supply or final clearing price below. Every bidder&apos;s secret
-            deposit and max price stay masked until you sign as that specific bidder to reveal
-            only their own result.
+            Adjust token supply. CipherBid walks an 8-tick ladder from the $0.50 reserve and
+            picks the highest price whose encrypted demand still fills the sale. The seller
+            cannot override that clearing price. Each bidder&apos;s secret deposit and max
+            price stay masked until you sign as that bidder.
           </p>
         </div>
 
         <button
           onClick={() => {
             setSupply(1200);
-            setClearingPrice(1.0);
             setBidders(DEFAULT_BIDDERS);
             setSettled(false);
             setRevealedBidders(new Set());
@@ -81,7 +101,6 @@ export function InteractiveSandbox() {
         </button>
       </div>
 
-      {/* Controls */}
       <div className="mt-5 grid gap-4 rounded-xl border border-slate-800 bg-slate-950/60 p-4 sm:grid-cols-3">
         <div>
           <label className="flex items-center justify-between text-xs font-medium text-slate-300">
@@ -101,29 +120,18 @@ export function InteractiveSandbox() {
             className="mt-2 w-full accent-amber-400"
           />
           <p className="mt-1 text-[11px] text-slate-500">
-            Lower supply to see oversubscribed partial fills &amp; automatic refunds.
+            Lower supply to force the FHE ladder to raise the clearing price above reserve.
           </p>
         </div>
 
         <div>
-          <label className="flex items-center justify-between text-xs font-medium text-slate-300">
-            <span>Final Fair Clearing Price</span>
-            <span className="font-mono text-amber-300">${clearingPrice.toFixed(2)}</span>
-          </label>
-          <input
-            type="range"
-            min={0.5}
-            max={2.25}
-            step={0.25}
-            value={clearingPrice}
-            onChange={(e) => {
-              setClearingPrice(Number(e.target.value));
-              setSettled(false);
-            }}
-            className="mt-2 w-full accent-amber-400"
-          />
+          <div className="text-xs font-medium text-slate-300">Discovered Clearing Price</div>
+          <div className="mt-2 font-mono text-2xl font-bold text-amber-300">
+            ${clearingPrice.toFixed(2)}
+          </div>
           <p className="mt-1 text-[11px] text-slate-500">
-            Bids below this automatically receive a 100% private refund.
+            Highest of 8 ticks (${TICKS[0].toFixed(2)}–${TICKS[7].toFixed(2)}) where demand still
+            covers supply. Undersubscribed sales stay at the ${RESERVE.toFixed(2)} reserve.
           </p>
         </div>
 
@@ -133,12 +141,45 @@ export function InteractiveSandbox() {
             className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-amber-300"
           >
             <Play className="h-4 w-4" />
-            {settled ? "Re-Run Private Settlement" : "Run Private FHE Settlement"}
+            {settled ? "Re-Run Private Settlement" : "Run Trustless FHE Settlement"}
           </button>
         </div>
       </div>
 
-      {/* Bidder Cards */}
+      <div className="mt-4 overflow-x-auto rounded-xl border border-slate-800">
+        <table className="w-full text-left text-[11px]">
+          <thead className="bg-slate-950/70 text-slate-400">
+            <tr>
+              <th className="px-3 py-2">Ladder tick</th>
+              {TICKS.map((tick) => (
+                <th key={tick} className="px-3 py-2 font-mono">
+                  ${tick.toFixed(2)}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            <tr className="border-t border-slate-800 text-slate-200">
+              <td className="px-3 py-2 text-slate-400">Demand (CBR)</td>
+              {TICKS.map((tick) => {
+                const demand = demandAt(tick, bidders);
+                const fills = demand >= supply;
+                return (
+                  <td
+                    key={tick}
+                    className={`px-3 py-2 font-mono ${
+                      tick === clearingPrice ? "text-amber-300" : fills ? "text-emerald-300" : "text-slate-500"
+                    }`}
+                  >
+                    {demand.toLocaleString()}
+                  </td>
+                );
+              })}
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
       <div className="mt-5 grid gap-4 md:grid-cols-3">
         {results.map((r) => {
           const isRevealed = revealedBidders.has(r.name);
@@ -202,10 +243,10 @@ export function InteractiveSandbox() {
                     </div>
                     <p className="pt-1 text-[11px] text-slate-400">
                       {!r.qualifies
-                        ? "Max price was below the clearing price → 100% refunded privately."
+                        ? "Max price was below the FHE clearing price → 100% refunded privately."
                         : r.refund > 0
                         ? "Supply cap hit → partial fill + exact unused balance refunded privately."
-                        : "Full fill at the fair clearing price!"}
+                        : "Full fill at the trustless clearing price!"}
                     </p>
                   </div>
                 )}
@@ -215,7 +256,6 @@ export function InteractiveSandbox() {
         })}
       </div>
 
-      {/* Aggregate Public Summary */}
       {settled && (
         <div className="mt-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-4 py-3.5">
           <div className="flex items-center gap-3">
@@ -228,11 +268,18 @@ export function InteractiveSandbox() {
                 <PrivacyBadge mode="aggregate" />
               </div>
               <p className="text-xs text-slate-400">
-                Only published when at least 3 bidders participated—individual bids stay private forever.
+                Clearing price is locked from FHE demand. Aggregate totals publish only when at
+                least 3 bidders participated.
               </p>
             </div>
           </div>
           <div className="flex items-center gap-6 text-right">
+            <div>
+              <div className="text-[11px] uppercase tracking-wider text-slate-400">Clearing</div>
+              <div className="font-mono text-base font-bold text-amber-300">
+                ${clearingPrice.toFixed(2)}
+              </div>
+            </div>
             <div>
               <div className="text-[11px] uppercase tracking-wider text-slate-400">Total Sold</div>
               <div className="font-mono text-base font-bold text-white">

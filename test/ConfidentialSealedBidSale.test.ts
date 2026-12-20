@@ -3,8 +3,10 @@ import { describe, it } from "node:test";
 import { network } from "hardhat";
 
 const UNIT = 1_000_000n; // 6 decimals
+const HCU_TX_CAP = 20_000_000;
+const HCU_DEPTH_CAP = 5_000_000;
 
-describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", function () {
+describe("CipherBid v3 — Trustless FHE ConfidentialSealedBidSale (Zama FHEVM v0.14)", function () {
   async function deployFixture() {
     const conn = await network.connect();
     const { viem, fhevm } = conn;
@@ -49,6 +51,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       duration?: bigint;
       maxBidders?: number;
       bidBondWei?: bigint;
+      priceTickSize?: bigint;
     }) => {
       const creator = opts?.creator ?? seller;
       const tokenAddr = opts?.token ?? saleToken.address;
@@ -60,6 +63,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       const endTime = (startTime === 0n ? now : startTime) + (opts?.duration ?? 3600n);
       const maxBidders = opts?.maxBidders ?? 16;
       const bidBondWei = opts?.bidBondWei ?? 0n;
+      const priceTickSize = opts?.priceTickSize ?? 0n;
 
       if (!opts?.skipMint && tokenAddr === saleToken.address) {
         await saleToken.write.mint([creator.account.address, supply], {
@@ -85,6 +89,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
           endTime,
           maxBidders,
           bidBondWei,
+          priceTickSize,
         ],
         { account: creator.account }
       );
@@ -111,6 +116,76 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       };
     };
 
+    const decryptClearingPrice = async (saleId: bigint) => {
+      const handle = await saleContract.read.getEncryptedClearingPrice([saleId]);
+      const pubDec = await fhevm.client.decryptPublicValuesWithSignatures({
+        encryptedValues: [handle],
+      });
+      return {
+        clearPrice: BigInt(pubDec.clearValues[0].value as bigint),
+        proof: pubDec.checkSignaturesArgs.decryptionProof as `0x${string}`,
+      };
+    };
+
+    const runTrustlessSettlement = async (
+      saleId: bigint,
+      settler: typeof alice = alice
+    ) => {
+      const bidderCount = await saleContract.read.getBidderCount([saleId]);
+      if (bidderCount === 0n) {
+        await saleContract.write.beginClearing([saleId], { account: settler.account });
+        return saleContract.read.getSale([saleId]);
+      }
+
+      if (bidderCount <= 2n) {
+        await saleContract.write.discoverClearing([saleId], { account: settler.account });
+      } else {
+        await saleContract.write.beginClearing([saleId], { account: settler.account });
+        let demandCount = 0n;
+        while (demandCount < bidderCount) {
+          await saleContract.write.accumulateDemandBatch([saleId, 2n], {
+            account: settler.account,
+          });
+          demandCount = (await saleContract.read.getSale([saleId])).demandCount;
+        }
+        await saleContract.write.computeClearingPrice([saleId], { account: settler.account });
+      }
+
+      const { clearPrice, proof } = await decryptClearingPrice(saleId);
+      await saleContract.write.finalizeClearingPrice([saleId, clearPrice, proof], {
+        account: settler.account,
+      });
+
+      if (bidderCount <= 6n) {
+        await saleContract.write.settleSale([saleId], { account: settler.account });
+      } else {
+        let status = (await saleContract.read.getSale([saleId])).status;
+        while (status === 3) {
+          await saleContract.write.settleBatch([saleId, 6n], { account: settler.account });
+          status = (await saleContract.read.getSale([saleId])).status;
+        }
+      }
+      return saleContract.read.getSale([saleId]);
+    };
+
+    const withdrawAllSellerFunds = async (saleId: bigint, who: typeof seller = seller) => {
+      await saleContract.write.withdrawPaymentProceeds([saleId], { account: who.account });
+      await saleContract.write.withdrawUnsoldTokens([saleId], { account: who.account });
+    };
+
+    const assertHcuSafe = async (hash: `0x${string}`) => {
+      const hcu = await fhevm.computeTransactionHCU(hash);
+      assert.ok(
+        hcu.globalHCU <= HCU_TX_CAP,
+        `tx HCU ${hcu.globalHCU} exceeds cap ${HCU_TX_CAP}`
+      );
+      assert.ok(
+        hcu.maxHCUDepth <= HCU_DEPTH_CAP,
+        `tx HCU depth ${hcu.maxHCUDepth} exceeds cap ${HCU_DEPTH_CAP}`
+      );
+      return hcu;
+    };
+
     return {
       viem,
       fhevm,
@@ -130,10 +205,14 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      decryptClearingPrice,
+      runTrustlessSettlement,
+      withdrawAllSellerFunds,
+      assertHcuSafe,
     };
   }
 
-  it("1. Runs full end-to-end sealed-bid lifecycle with confidential allocations, refunds, and seller withdrawal", async () => {
+  it("1. Runs full end-to-end sealed-bid lifecycle with trustless FHE clearing, confidential allocations, refunds, and isolated seller withdrawals", async () => {
     const {
       fhevm,
       testClient,
@@ -147,6 +226,8 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      runTrustlessSettlement,
+      withdrawAllSellerFunds,
     } = await deployFixture();
 
     await fundBidder(alice, 2_000n * UNIT);
@@ -157,6 +238,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       supply: 10_000n * UNIT,
       reservePrice: 500_000n,
       duration: 600n,
+      priceTickSize: 250_000n,
     });
 
     const aliceEnc = await encryptBid(alice.account.address, 1_000n * UNIT, 2n * UNIT);
@@ -181,7 +263,11 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.mine({ blocks: 1 });
 
     await saleContract.write.closeSale([saleId], { account: alice.account });
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account });
+    const sale = await runTrustlessSettlement(saleId, alice);
+
+    // Undersubscribed: demand at reserve cannot fill 10,000 CBR, so clearing stays at $0.50.
+    assert.equal(sale.clearingPrice, 500_000n);
+    assert.equal(sale.status, 4); // Settled
 
     const aliceHandles = await saleContract.read.getMyBidHandles([saleId, alice.account.address]);
     assert.equal(
@@ -190,7 +276,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
         contractAddress: saleContract.address,
         userAddress: alice.account.address,
       }),
-      1_000n * UNIT
+      2_000n * UNIT
     );
 
     const carolHandles = await saleContract.read.getMyBidHandles([saleId, carol.account.address]);
@@ -200,7 +286,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
         contractAddress: saleContract.address,
         userAddress: carol.account.address,
       }),
-      0n
+      1_000n * UNIT
     );
     assert.equal(
       await fhevm.helpers.decryptUint64({
@@ -208,7 +294,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
         contractAddress: saleContract.address,
         userAddress: carol.account.address,
       }),
-      500n * UNIT
+      0n
     );
 
     await saleContract.write.claim([saleId], { account: alice.account });
@@ -221,7 +307,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
         contractAddress: saleToken.address,
         userAddress: alice.account.address,
       }),
-      1_000n * UNIT
+      2_000n * UNIT
     );
     assert.equal(
       await fhevm.helpers.decryptUint64({
@@ -229,17 +315,17 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
         contractAddress: cUsdc.address,
         userAddress: carol.account.address,
       }),
-      1_000n * UNIT
+      500n * UNIT
     );
 
-    await saleContract.write.withdrawProceeds([saleId], { account: seller.account });
+    await withdrawAllSellerFunds(saleId, seller);
     assert.equal(
       await fhevm.helpers.decryptUint64({
         euint64: await cUsdc.read.confidentialBalanceOf([seller.account.address]),
         contractAddress: cUsdc.address,
         userAddress: seller.account.address,
       }),
-      1_600n * UNIT
+      2_100n * UNIT
     );
     assert.equal(
       await fhevm.helpers.decryptUint64({
@@ -247,7 +333,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
         contractAddress: saleToken.address,
         userAddress: seller.account.address,
       }),
-      8_400n * UNIT
+      5_800n * UNIT
     );
   });
 
@@ -255,7 +341,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     const {
       fhevm,
       testClient,
-      seller,
       alice,
       bob,
       carol,
@@ -263,6 +348,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      runTrustlessSettlement,
     } = await deployFixture();
 
     await fundBidder(alice, 1_000n * UNIT);
@@ -273,6 +359,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       supply: 5_000n * UNIT,
       reservePrice: 500_000n,
       duration: 300n,
+      priceTickSize: 250_000n,
     });
 
     for (const [w, amt, p] of [
@@ -290,7 +377,8 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.increaseTime({ seconds: 400 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([saleId]);
-    await saleContract.write.settleSale([saleId, 500_000n], { account: seller.account });
+    const settled = await runTrustlessSettlement(saleId);
+    assert.equal(settled.clearingPrice, 500_000n);
 
     const salePre = await saleContract.read.getSale([saleId]);
     assert.equal(salePre.publicTotalsEnabled, true);
@@ -308,7 +396,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
 
     const proof = pubDec.checkSignaturesArgs.decryptionProof;
 
-    // Tampered cleartext must revert KMS checkSignatures
     await assert.rejects(
       saleContract.write.finalizePublicTotals([saleId, clearRaised + 1n, clearSold, proof])
     );
@@ -319,7 +406,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     assert.equal(sale.clearTotalRaised, 700n * UNIT);
     assert.equal(sale.clearTotalSold, 1_400n * UNIT);
 
-    // Replay reverts
     await assert.rejects(
       saleContract.write.finalizePublicTotals([saleId, clearRaised, clearSold, proof])
     );
@@ -336,6 +422,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      runTrustlessSettlement,
     } = await deployFixture();
 
     await fundBidder(alice, 1_000n * UNIT);
@@ -350,7 +437,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.increaseTime({ seconds: 400 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([saleId]);
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account });
+    await runTrustlessSettlement(saleId);
 
     const aliceHandles = await saleContract.read.getMyBidHandles([saleId, alice.account.address]);
     assert.equal(
@@ -381,7 +468,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     );
   });
 
-  it("4. Handles oversubscribed sale with randomized offset (M-2), exact supply conservation & 100% excess refunds", async () => {
+  it("4. Discovers an oversubscribed clearing price above reserve and conserves supply with 100% excess refunds", async () => {
     const {
       fhevm,
       testClient,
@@ -395,6 +482,8 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      runTrustlessSettlement,
+      withdrawAllSellerFunds,
     } = await deployFixture();
 
     await fundBidder(alice, 500n * UNIT);
@@ -405,6 +494,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       supply: 500n * UNIT,
       reservePrice: 1n * UNIT,
       duration: 300n,
+      priceTickSize: 250_000n,
     });
 
     for (const [w, amt, p] of [
@@ -422,18 +512,15 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.increaseTime({ seconds: 400 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([saleId]);
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account });
-
-    const sale = await saleContract.read.getSale([saleId]);
+    const sale = await runTrustlessSettlement(saleId);
+    assert.equal(sale.clearingPrice, 1_500_000n);
     assert.ok(sale.settlementOffset < 3);
 
     await saleContract.write.claim([saleId], { account: alice.account });
     await saleContract.write.claim([saleId], { account: bob.account });
     await saleContract.write.claim([saleId], { account: carol.account });
-    await saleContract.write.withdrawProceeds([saleId], { account: seller.account });
+    await withdrawAllSellerFunds(saleId, seller);
 
-    // Regardless of settlementOffset, exact conservation holds:
-    // sum(tokens) == 500 CBR, each bidder's (spent + remaining cUSDC) == 500 cUSDC, seller raised == 500 cUSDC
     let totalTokensWon = 0n;
     for (const w of [alice, bob, carol]) {
       const tok = await fhevm.helpers.decryptUint64({
@@ -446,19 +533,18 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
         contractAddress: cUsdc.address,
         userAddress: w.account.address,
       });
-      assert.equal(tok + usd, 500n * UNIT);
+      const spent = (tok / UNIT) * 1_500_000n;
+      assert.equal(spent + usd, 500n * UNIT);
       totalTokensWon += tok;
     }
     assert.equal(totalTokensWon, 500n * UNIT);
 
-    assert.equal(
-      await fhevm.helpers.decryptUint64({
-        euint64: await cUsdc.read.confidentialBalanceOf([seller.account.address]),
-        contractAddress: cUsdc.address,
-        userAddress: seller.account.address,
-      }),
-      500n * UNIT
-    );
+    const sellerUsd = await fhevm.helpers.decryptUint64({
+      euint64: await cUsdc.read.confidentialBalanceOf([seller.account.address]),
+      contractAddress: cUsdc.address,
+      userAddress: seller.account.address,
+    });
+    assert.equal(sellerUsd, 750n * UNIT);
     assert.equal(
       await fhevm.helpers.decryptUint64({
         euint64: await saleToken.read.confidentialBalanceOf([seller.account.address]),
@@ -473,7 +559,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     const {
       fhevm,
       testClient,
-      seller,
       alice,
       dave,
       cUsdc,
@@ -482,6 +567,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      runTrustlessSettlement,
     } = await deployFixture();
 
     await fundBidder(alice, 1_000n * UNIT);
@@ -512,7 +598,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.increaseTime({ seconds: 400 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([saleId]);
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account });
+    await runTrustlessSettlement(saleId);
 
     const aliceHandles = await saleContract.read.getMyBidHandles([saleId, alice.account.address]);
     assert.equal(
@@ -535,7 +621,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     );
   });
 
-  it("6. Enforces strict state machine, param validation (L-1/L-3), duplicate-bid, and double-claim guards", async () => {
+  it("6. Enforces strict state machine, param validation, duplicate-bid, seller inability to override clearing, and double-claim guards", async () => {
     const {
       testClient,
       seller,
@@ -548,17 +634,16 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      decryptClearingPrice,
     } = await deployFixture();
 
     await fundBidder(alice, 500n * UNIT);
     await fundBidder(bob, 500n * UNIT);
     await fundBidder(carol, 500n * UNIT);
 
-    // L-1: maxBidPerWallet < reservePrice reverts
     await assert.rejects(
       createTestSale({ reservePrice: 2n * UNIT, maxBidPerWallet: 1n * UNIT })
     );
-    // L-1: title > 128 bytes reverts
     await assert.rejects(createTestSale({ title: "A".repeat(129) }));
 
     const { saleId } = await createTestSale({
@@ -566,6 +651,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       duration: 300n,
       reservePrice: 1n * UNIT,
       maxBidders: 2,
+      priceTickSize: 250_000n,
     });
 
     const earlyEnc = await encryptBid(alice.account.address, 100n * UNIT, 1n * UNIT);
@@ -584,7 +670,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       { account: alice.account }
     );
 
-    // Duplicate bid reverts
     const dupEnc = await encryptBid(alice.account.address, 50n * UNIT, 1n * UNIT);
     await assert.rejects(
       saleContract.write.submitBid(
@@ -599,7 +684,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       { account: bob.account }
     );
 
-    // Capacity full -> Carol reverts, seller can close early
     const carolEnc = await encryptBid(carol.account.address, 100n * UNIT, 1n * UNIT);
     await assert.rejects(
       saleContract.write.submitBid(
@@ -609,31 +693,40 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     );
 
     await saleContract.write.closeSale([saleId], { account: seller.account });
+    await saleContract.write.discoverClearing([saleId], { account: alice.account });
+
+    const { clearPrice, proof } = await decryptClearingPrice(saleId);
+    // Seller cannot substitute a different ladder tick or an off-ladder price.
     await assert.rejects(
-      saleContract.write.settleSale([saleId, 1n * UNIT], { account: alice.account })
+      saleContract.write.finalizeClearingPrice([saleId, clearPrice + 250_000n, proof], {
+        account: seller.account,
+      })
     );
     await assert.rejects(
-      saleContract.write.settleSale([saleId, 999_999n], { account: seller.account })
+      saleContract.write.finalizeClearingPrice([saleId, 999_999n, proof], {
+        account: seller.account,
+      })
     );
 
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account });
+    await saleContract.write.finalizeClearingPrice([saleId, clearPrice, proof], {
+      account: alice.account,
+    });
+    await saleContract.write.settleSale([saleId], { account: bob.account });
     await saleContract.write.claim([saleId], { account: alice.account });
     await assert.rejects(saleContract.write.claim([saleId], { account: alice.account }));
-    await saleContract.write.withdrawProceeds([saleId], { account: seller.account });
+    await saleContract.write.withdrawPaymentProceeds([saleId], { account: seller.account });
     await assert.rejects(
-      saleContract.write.withdrawProceeds([saleId], { account: seller.account })
+      saleContract.write.withdrawPaymentProceeds([saleId], { account: seller.account })
     );
 
-    // Suppress unused warning
     void saleToken;
     void getBlockTime;
   });
 
-  it("7. Supports permissionless paginated batch settlement (H-1 + L-2 overflow-safe batchSize)", async () => {
+  it("7. Supports permissionless paginated demand discovery and batch settlement (H-1 + L-2 overflow-safe batchSize)", async () => {
     const {
       fhevm,
       testClient,
-      seller,
       alice,
       bob,
       carol,
@@ -643,6 +736,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      decryptClearingPrice,
     } = await deployFixture();
 
     await fundBidder(alice, 500n * UNIT);
@@ -653,6 +747,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       supply: 2_000n * UNIT,
       reservePrice: 1n * UNIT,
       duration: 300n,
+      priceTickSize: 250_000n,
     });
 
     for (const [w, amt, p] of [
@@ -671,16 +766,31 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([saleId]);
 
-    await saleContract.write.beginSettlement([saleId, 1n * UNIT], { account: seller.account });
+    await assert.rejects(
+      saleContract.write.discoverClearing([saleId], { account: dave.account })
+    );
 
-    // H-1: Non-seller (dave) can permissionlessly advance settleBatch!
+    await saleContract.write.beginClearing([saleId], { account: dave.account });
+    await saleContract.write.accumulateDemandBatch([saleId, 1n], { account: dave.account });
+    assert.equal((await saleContract.read.getSale([saleId])).demandCount, 1n);
+
+    await saleContract.write.accumulateDemandBatch([saleId, (1n << 255n)], {
+      account: dave.account,
+    });
+    assert.equal((await saleContract.read.getSale([saleId])).demandCount, 3n);
+
+    await saleContract.write.computeClearingPrice([saleId], { account: dave.account });
+    const { clearPrice, proof } = await decryptClearingPrice(saleId);
+    await saleContract.write.finalizeClearingPrice([saleId, clearPrice, proof], {
+      account: dave.account,
+    });
+
     await saleContract.write.settleBatch([saleId, 1n], { account: dave.account });
     assert.equal((await saleContract.read.getSale([saleId])).settledCount, 1n);
 
-    // L-2: Huge batchSize (type(uint256).max) must NOT overflow!
     await saleContract.write.settleBatch([saleId, (1n << 255n)], { account: dave.account });
     const finalSale = await saleContract.read.getSale([saleId]);
-    assert.equal(finalSale.status, 3); // Settled
+    assert.equal(finalSale.status, 4); // Settled
     assert.equal(finalSale.settledCount, 3n);
 
     await saleContract.write.claim([saleId], { account: carol.account });
@@ -705,9 +815,10 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       saleContract,
       getBlockTime,
       createTestSale,
+      runTrustlessSettlement,
+      withdrawAllSellerFunds,
     } = await deployFixture();
 
-    // Legitimate Genesis Sale #0 escrows 10,000 CBR
     const { saleId: genesisId } = await createTestSale({
       supply: 10_000n * UNIT,
       duration: 3600n,
@@ -716,37 +827,33 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
 
     const now = await getBlockTime();
 
-    // C-1a: saleToken == paymentToken reverts
     await cUsdc.write.setOperator([saleContract.address, Number(now + 3600n)], {
       account: dave.account,
     });
     await assert.rejects(
       saleContract.write.createSale(
-        ["Bad Sale", cUsdc.address, 100n * UNIT, 1n * UNIT, 0n, 0n, now + 600n, 8, 0n],
+        ["Bad Sale", cUsdc.address, 100n * UNIT, 1n * UNIT, 0n, 0n, now + 600n, 8, 0n, 0n],
         { account: dave.account }
       )
     );
 
-    // C-1b: past endTime reverts
     await saleToken.write.setOperator([saleContract.address, Number(now + 3600n)], {
       account: dave.account,
     });
     await assert.rejects(
       saleContract.write.createSale(
-        ["Past Sale", saleToken.address, 100n * UNIT, 1n * UNIT, 0n, now - 200n, now - 10n, 8, 0n],
+        ["Past Sale", saleToken.address, 100n * UNIT, 1n * UNIT, 0n, now - 200n, now - 10n, 8, 0n, 0n],
         { account: dave.account }
       )
     );
 
-    // C-1c: stale startTime (> 5 min in past) reverts
     await assert.rejects(
       saleContract.write.createSale(
-        ["Stale Start", saleToken.address, 100n * UNIT, 1n * UNIT, 0n, now - 600n, now + 600n, 8, 0n],
+        ["Stale Start", saleToken.address, 100n * UNIT, 1n * UNIT, 0n, now - 600n, now + 600n, 8, 0n, 0n],
         { account: dave.account }
       )
     );
 
-    // C-1d: Attacker Dave has 0 CBR, creates unfunded sale claiming 10,000 CBR, closes, settles, withdraws
     const { saleId: attackerSaleId } = await createTestSale({
       creator: dave,
       skipMint: true,
@@ -758,10 +865,9 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.increaseTime({ seconds: 200 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([attackerSaleId], { account: dave.account });
-    await saleContract.write.settleSale([attackerSaleId, 500_000n], { account: dave.account });
-    await saleContract.write.withdrawProceeds([attackerSaleId], { account: dave.account });
+    await runTrustlessSettlement(attackerSaleId, dave);
+    await withdrawAllSellerFunds(attackerSaleId, dave);
 
-    // Dave stole ZERO CBR from Genesis Sale #0!
     const daveBal = await fhevm.helpers.decryptUint64({
       euint64: await saleToken.read.confidentialBalanceOf([dave.account.address]),
       contractAddress: saleToken.address,
@@ -769,12 +875,11 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     });
     assert.equal(daveBal, 0n);
 
-    // Genesis Sale #0's 10,000 CBR is still 100% intact when seller settles & withdraws!
     await testClient.increaseTime({ seconds: 4000 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([0n], { account: seller.account });
-    await saleContract.write.settleSale([0n, 500_000n], { account: seller.account });
-    await saleContract.write.withdrawProceeds([0n], { account: seller.account });
+    await runTrustlessSettlement(0n, seller);
+    await withdrawAllSellerFunds(0n, seller);
 
     const sellerBal = await fhevm.helpers.decryptUint64({
       euint64: await saleToken.read.confidentialBalanceOf([seller.account.address]),
@@ -810,7 +915,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
 
     const enc = await encryptBid(alice.account.address, 400n * UNIT, 1n * UNIT);
 
-    // H-2: Wrong bond reverts
     await assert.rejects(
       saleContract.write.submitBid(
         [saleId, enc.encBidAmount, enc.encMaxPrice, enc.inputProof],
@@ -818,26 +922,22 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       )
     );
 
-    // Valid bond succeeds
     await saleContract.write.submitBid(
       [saleId, enc.encBidAmount, enc.encMaxPrice, enc.inputProof],
       { account: alice.account, value: bond }
     );
 
-    // Cancel before endTime + 7 days reverts
     await testClient.increaseTime({ seconds: 400 });
     await testClient.mine({ blocks: 1 });
     await assert.rejects(
       saleContract.write.cancelUnsettledSale([saleId], { account: alice.account })
     );
 
-    // Advance past 7-day timeout -> permissionless cancel succeeds
     await testClient.increaseTime({ seconds: 7 * 86400 + 10 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.cancelUnsettledSale([saleId], { account: alice.account });
-    assert.equal((await saleContract.read.getSale([saleId])).status, 4); // Cancelled
+    assert.equal((await saleContract.read.getSale([saleId])).status, 5); // Cancelled
 
-    // Bidder recovers 100% cUSDC + native bond
     const ethBefore = await publicClient.getBalance({ address: alice.account.address });
     const txHash = await saleContract.write.claimRefund([saleId], { account: alice.account });
     const rcpt = await publicClient.waitForTransactionReceipt({ hash: txHash });
@@ -854,7 +954,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       500n * UNIT
     );
 
-    // Seller recovers escrowed tokens
     await saleContract.write.withdrawCancelledTokens([saleId], { account: seller.account });
     assert.equal(
       await fhevm.helpers.decryptUint64({
@@ -880,6 +979,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      runTrustlessSettlement,
     } = await deployFixture();
 
     const brokenToken = await viem.deployContract("MockRevertingSaleToken");
@@ -897,9 +997,9 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       supply: 1_000n * UNIT,
       reservePrice: 1n * UNIT,
       duration: 300n,
+      priceTickSize: 250_000n,
     });
 
-    // Alice & Bob bid below clearing price ($0.50 < $1.00) -> 100% refund owed
     for (const w of [alice, bob]) {
       const enc = await encryptBid(w.account.address, 300n * UNIT, 500_000n);
       await saleContract.write.submitBid(
@@ -911,12 +1011,10 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.increaseTime({ seconds: 400 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([saleId]);
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account });
+    await runTrustlessSettlement(saleId);
 
-    // Break saleToken transfers!
     await brokenToken.write.setFailTransfers([true]);
 
-    // Alice uses claimRefund() -> succeeds and recovers full $500 cUSDC!
     await saleContract.write.claimRefund([saleId], { account: alice.account });
     assert.equal(
       await fhevm.helpers.decryptUint64({
@@ -927,7 +1025,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       500n * UNIT
     );
 
-    // Bob uses one-click claim() -> try/catch isolates broken token and STILL delivers full $500 cUSDC!
     await saleContract.write.claim([saleId], { account: bob.account });
     assert.equal(
       await fhevm.helpers.decryptUint64({
@@ -943,13 +1040,13 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     const {
       fhevm,
       testClient,
-      seller,
       alice,
       bob,
       saleContract,
       fundBidder,
       createTestSale,
       encryptBid,
+      runTrustlessSettlement,
     } = await deployFixture();
 
     await fundBidder(alice, 500n * UNIT);
@@ -968,12 +1065,11 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.increaseTime({ seconds: 400 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([saleId]);
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account });
+    await runTrustlessSettlement(saleId);
 
     const sale = await saleContract.read.getSale([saleId]);
     assert.equal(sale.publicTotalsEnabled, false);
 
-    // Aggregate totals are NOT publicly decryptable for < 3 bidders
     const [totalRaisedHandle] = await saleContract.read.getEncryptedSaleTotals([saleId]);
     await assert.rejects(
       fhevm.helpers.decryptPublicUint64({ euint64: totalRaisedHandle })
@@ -996,14 +1092,14 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       getBlockTime,
       fundBidder,
       encryptBid,
+      runTrustlessSettlement,
+      withdrawAllSellerFunds,
     } = await deployFixture();
 
-    // Faucet cap enforced (> 1,000,000 CBR reverts)
     await assert.rejects(
       saleToken.write.faucetMint([1_000_001n * UNIT], { account: alice.account })
     );
 
-    // Non-deployer Alice calls faucetMint, launches a sale, Bob bids, Alice settles & withdraws!
     const supply = 5_000n * UNIT;
     await saleToken.write.faucetMint([supply], { account: alice.account });
     const now = await getBlockTime();
@@ -1022,6 +1118,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
         now + 300n,
         16,
         0n,
+        250_000n,
       ],
       { account: alice.account }
     );
@@ -1036,8 +1133,9 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.increaseTime({ seconds: 400 });
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([saleId], { account: bob.account });
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: alice.account });
-    await saleContract.write.withdrawProceeds([saleId], { account: alice.account });
+    const sale = await runTrustlessSettlement(saleId, bob);
+    assert.equal(sale.clearingPrice, 1n * UNIT);
+    await withdrawAllSellerFunds(saleId, alice);
 
     assert.equal(
       await fhevm.helpers.decryptUint64({
@@ -1048,14 +1146,13 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       250n * UNIT
     );
 
-    // uint64 supply cap enforced on mint()
     const maxU64 = (1n << 64n) - 1n;
     await assert.rejects(
       saleToken.write.mint([seller.account.address, maxU64], { account: seller.account })
     );
   });
 
-  it("13. Handles 0-bidder sale cleanly (settle + seller recovers 100% escrowed tokens, k-anonymity false)", async () => {
+  it("13. Handles 0-bidder sale cleanly (settle at reserve + seller recovers 100% escrowed tokens, k-anonymity false)", async () => {
     const {
       fhevm,
       testClient,
@@ -1063,6 +1160,8 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       saleToken,
       saleContract,
       createTestSale,
+      runTrustlessSettlement,
+      withdrawAllSellerFunds,
     } = await deployFixture();
 
     const { saleId } = await createTestSale({
@@ -1075,13 +1174,12 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.mine({ blocks: 1 });
 
     await saleContract.write.closeSale([saleId]);
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account });
-
-    const sale = await saleContract.read.getSale([saleId]);
-    assert.equal(sale.status, 3); // Settled
+    const sale = await runTrustlessSettlement(saleId, seller);
+    assert.equal(sale.status, 4); // Settled
+    assert.equal(sale.clearingPrice, 1n * UNIT);
     assert.equal(sale.publicTotalsEnabled, false);
 
-    await saleContract.write.withdrawProceeds([saleId], { account: seller.account });
+    await withdrawAllSellerFunds(saleId, seller);
     assert.equal(
       await fhevm.helpers.decryptUint64({
         euint64: await saleToken.read.confidentialBalanceOf([seller.account.address]),
@@ -1092,17 +1190,19 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     );
   });
 
-  it("14. Enforces UsePaginatedSettlement for >8 bidders (9 bidders) and settles accurately across 3 batches", async () => {
+  it("14. Enforces UsePaginatedSettlement for >6 bidders and settles accurately across demand + settlement batches", async () => {
     const {
       fhevm,
       wallets,
       testClient,
-      seller,
       saleToken,
       saleContract,
       fundBidder,
       createTestSale,
       encryptBid,
+      decryptClearingPrice,
+      assertHcuSafe,
+      publicClient,
     } = await deployFixture();
 
     const bidders = wallets.slice(1, 10); // 9 distinct bidders
@@ -1113,6 +1213,7 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       reservePrice: 1n * UNIT,
       duration: 600n,
       maxBidders: 16,
+      priceTickSize: 250_000n,
     });
 
     for (const w of bidders) {
@@ -1128,23 +1229,37 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     await testClient.mine({ blocks: 1 });
     await saleContract.write.closeSale([saleId]);
 
-    // L-3: Single-tx settleSale MUST revert for 9 > 8 bidders
+    await saleContract.write.beginClearing([saleId], { account: bidders[0].account });
+    for (let i = 0; i < 5; i++) {
+      const hash = await saleContract.write.accumulateDemandBatch([saleId, 2n], {
+        account: bidders[0].account,
+      });
+      await publicClient.waitForTransactionReceipt({ hash });
+      await assertHcuSafe(hash);
+    }
+    await saleContract.write.computeClearingPrice([saleId], { account: bidders[1].account });
+    const { clearPrice, proof } = await decryptClearingPrice(saleId);
+    assert.equal(clearPrice, 1n * UNIT);
+    await saleContract.write.finalizeClearingPrice([saleId, clearPrice, proof], {
+      account: bidders[1].account,
+    });
+
     await assert.rejects(
-      saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account })
+      saleContract.write.settleSale([saleId], { account: bidders[0].account })
     );
 
-    // Paginated settlement: 3 batches of 3 (permissionlessly driven by bidders[0])
-    await saleContract.write.beginSettlement([saleId, 1n * UNIT], { account: seller.account });
-    await saleContract.write.settleBatch([saleId, 3n], { account: bidders[0].account });
-    await saleContract.write.settleBatch([saleId, 3n], { account: bidders[1].account });
-    await saleContract.write.settleBatch([saleId, 3n], { account: bidders[2].account });
+    const batch1 = await saleContract.write.settleBatch([saleId, 6n], {
+      account: bidders[0].account,
+    });
+    await publicClient.waitForTransactionReceipt({ hash: batch1 });
+    await assertHcuSafe(batch1);
+    await saleContract.write.settleBatch([saleId, 6n], { account: bidders[1].account });
 
     const sale = await saleContract.read.getSale([saleId]);
-    assert.equal(sale.status, 3); // Settled
+    assert.equal(sale.status, 4); // Settled
     assert.equal(sale.settledCount, 9n);
     assert.equal(sale.publicTotalsEnabled, true);
 
-    // Verify KMS aggregate totals == $900 raised, 900 CBR sold
     const [raisedH, soldH] = await saleContract.read.getEncryptedSaleTotals([saleId]);
     const pubDec = await fhevm.client.decryptPublicValuesWithSignatures({
       encryptedValues: [raisedH, soldH],
@@ -1152,7 +1267,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     assert.equal(BigInt(pubDec.clearValues[0].value as bigint), 900n * UNIT);
     assert.equal(BigInt(pubDec.clearValues[1].value as bigint), 900n * UNIT);
 
-    // Spot-check claim on last bidder
     await saleContract.write.claim([saleId], { account: bidders[8].account });
     assert.equal(
       await fhevm.helpers.decryptUint64({
@@ -1168,7 +1282,6 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     const {
       fhevm,
       testClient,
-      seller,
       alice,
       bob,
       carol,
@@ -1178,34 +1291,32 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       fundBidder,
       createTestSale,
       encryptBid,
+      runTrustlessSettlement,
     } = await deployFixture();
 
     await fundBidder(alice, 500n * UNIT);
     await fundBidder(bob, 500n * UNIT);
     await fundBidder(carol, 500n * UNIT);
 
-    // Exact-fill supply = 500 CBR @ $1.00
     const { saleId } = await createTestSale({
       supply: 500n * UNIT,
       reservePrice: 1n * UNIT,
       duration: 300n,
+      priceTickSize: 250_000n,
     });
 
-    // Alice bids exact $500 @ $1.00 -> exact 100% fill
     const aEnc = await encryptBid(alice.account.address, 500n * UNIT, 1n * UNIT);
     await saleContract.write.submitBid(
       [saleId, aEnc.encBidAmount, aEnc.encMaxPrice, aEnc.inputProof],
       { account: alice.account }
     );
 
-    // Bob submits explicit 0-amount encrypted bid -> accepted cleanly with 0 allocation & 0 refund
     const bEnc = await encryptBid(bob.account.address, 0n, 2n * UNIT);
     await saleContract.write.submitBid(
       [saleId, bEnc.encBidAmount, bEnc.encMaxPrice, bEnc.inputProof],
       { account: bob.account }
     );
 
-    // Advance past endTime -> Carol's late bid MUST revert
     await testClient.increaseTime({ seconds: 350 });
     await testClient.mine({ blocks: 1 });
     const cEnc = await encryptBid(carol.account.address, 100n * UNIT, 2n * UNIT);
@@ -1217,9 +1328,9 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
     );
 
     await saleContract.write.closeSale([saleId]);
-    await saleContract.write.settleSale([saleId, 1n * UNIT], { account: seller.account });
+    const sale = await runTrustlessSettlement(saleId);
+    assert.equal(sale.clearingPrice, 1n * UNIT);
 
-    // Alice calls independent claimRefund() then claimTokens(), and double-calls revert
     await saleContract.write.claimRefund([saleId], { account: alice.account });
     await assert.rejects(saleContract.write.claimRefund([saleId], { account: alice.account }));
 
@@ -1243,5 +1354,148 @@ describe("CipherBid — Hardened ConfidentialSealedBidSale (Zama FHEVM v0.14)", 
       }),
       500n * UNIT
     );
+  });
+
+  it("16. Clears at reserve when undersubscribed, at the exact-fill tick, and at a boundary maxPrice equal to the tick", async () => {
+    const {
+      testClient,
+      alice,
+      bob,
+      carol,
+      saleContract,
+      fundBidder,
+      createTestSale,
+      encryptBid,
+      runTrustlessSettlement,
+    } = await deployFixture();
+
+    await fundBidder(alice, 1_000n * UNIT);
+    await fundBidder(bob, 1_000n * UNIT);
+    await fundBidder(carol, 1_000n * UNIT);
+
+    // Undersubscribed at every tick -> reserve
+    const under = await createTestSale({
+      supply: 5_000n * UNIT,
+      reservePrice: 1n * UNIT,
+      duration: 300n,
+      priceTickSize: 250_000n,
+    });
+    for (const w of [alice, bob]) {
+      const enc = await encryptBid(w.account.address, 200n * UNIT, 2n * UNIT);
+      await saleContract.write.submitBid(
+        [under.saleId, enc.encBidAmount, enc.encMaxPrice, enc.inputProof],
+        { account: w.account }
+      );
+    }
+
+    // Exact fill at $1.50: Alice 300 + Bob 300 = 400 tokens? 450/1.50 = 300 each = 600 > 400
+    // Use supply 400, Alice $300 @ $1.50 => 200 tokens, Bob $300 @ $1.50 => 200 tokens. Exact 400.
+    const exact = await createTestSale({
+      supply: 400n * UNIT,
+      reservePrice: 1n * UNIT,
+      duration: 300n,
+      priceTickSize: 250_000n,
+    });
+    for (const w of [alice, bob]) {
+      const enc = await encryptBid(w.account.address, 300n * UNIT, 1_500_000n);
+      await saleContract.write.submitBid(
+        [exact.saleId, enc.encBidAmount, enc.encMaxPrice, enc.inputProof],
+        { account: w.account }
+      );
+    }
+
+    // Boundary: Carol maxPrice == $1.25 tick must qualify at that tick.
+    const boundary = await createTestSale({
+      supply: 100n * UNIT,
+      reservePrice: 1n * UNIT,
+      duration: 300n,
+      priceTickSize: 250_000n,
+    });
+    const cEnc = await encryptBid(carol.account.address, 250n * UNIT, 1_250_000n);
+    await saleContract.write.submitBid(
+      [boundary.saleId, cEnc.encBidAmount, cEnc.encMaxPrice, cEnc.inputProof],
+      { account: carol.account }
+    );
+
+    await testClient.increaseTime({ seconds: 400 });
+    await testClient.mine({ blocks: 1 });
+
+    await saleContract.write.closeSale([under.saleId]);
+    const underSale = await runTrustlessSettlement(under.saleId);
+    assert.equal(underSale.clearingPrice, 1n * UNIT);
+
+    await saleContract.write.closeSale([exact.saleId]);
+    const exactSale = await runTrustlessSettlement(exact.saleId);
+    // Demand at $1.50 = 400 exactly; demand at $1.75 = 0 because maxPrice is $1.50.
+    assert.equal(exactSale.clearingPrice, 1_500_000n);
+
+    await saleContract.write.closeSale([boundary.saleId]);
+    const boundarySale = await runTrustlessSettlement(boundary.saleId);
+    // maxPrice equals the $1.25 tick, so Carol still qualifies there: 250 / 1.25 = 200 >= 100.
+    // She does not qualify at $1.50, so the highest filling tick is $1.25.
+    assert.equal(boundarySale.clearingPrice, 1_250_000n);
+  });
+
+  it("17. [V3-2] Isolates seller cUSDC proceeds from a reverting sale token unsold-token withdrawal", async () => {
+    const {
+      viem,
+      fhevm,
+      testClient,
+      seller,
+      alice,
+      cUsdc,
+      saleContract,
+      getBlockTime,
+      fundBidder,
+      createTestSale,
+      encryptBid,
+      runTrustlessSettlement,
+    } = await deployFixture();
+
+    const brokenToken = await viem.deployContract("MockRevertingSaleToken");
+    const now = await getBlockTime();
+    await brokenToken.write.setOperator([saleContract.address, Number(now + 86400n)], {
+      account: seller.account,
+    });
+
+    await fundBidder(alice, 500n * UNIT);
+    const { saleId } = await createTestSale({
+      token: brokenToken.address,
+      skipMint: true,
+      supply: 1_000n * UNIT,
+      reservePrice: 1n * UNIT,
+      duration: 300n,
+      priceTickSize: 250_000n,
+    });
+
+    const enc = await encryptBid(alice.account.address, 200n * UNIT, 1n * UNIT);
+    await saleContract.write.submitBid(
+      [saleId, enc.encBidAmount, enc.encMaxPrice, enc.inputProof],
+      { account: alice.account }
+    );
+
+    await testClient.increaseTime({ seconds: 400 });
+    await testClient.mine({ blocks: 1 });
+    await saleContract.write.closeSale([saleId]);
+    await runTrustlessSettlement(saleId);
+
+    await brokenToken.write.setFailTransfers([true]);
+
+    await saleContract.write.withdrawPaymentProceeds([saleId], { account: seller.account });
+    assert.equal(
+      await fhevm.helpers.decryptUint64({
+        euint64: await cUsdc.read.confidentialBalanceOf([seller.account.address]),
+        contractAddress: cUsdc.address,
+        userAddress: seller.account.address,
+      }),
+      200n * UNIT
+    );
+
+    await assert.rejects(
+      saleContract.write.withdrawUnsoldTokens([saleId], { account: seller.account })
+    );
+    const sale = await saleContract.read.getSale([saleId]);
+    assert.equal(sale.paymentProceedsWithdrawn, true);
+    assert.equal(sale.unsoldTokensWithdrawn, false);
   });
 });

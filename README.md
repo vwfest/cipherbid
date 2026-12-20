@@ -13,7 +13,7 @@ Standard on-chain token sales expose every bid size and price in the public memp
 2. **Demand Manipulation:** Early large bids distort price discovery, while late-stage observers free-ride on others' conviction.
 3. **Permanent Portfolio Exposure:** Every wallet's allocation, spend, and refund is permanently visible on BscScan.
 
-**CipherBid eliminates all three by math.** Using Fully Homomorphic Encryption (Zama FHEVM v0.14), every bidder's deposit (`cUSDCMock`) and maximum price per token are encrypted in the browser before touching BNB Chain. Settlement—price qualification, supply-capped allocation, exact cost, and refunds—runs homomorphically on encrypted `euint64` state. Both the launch token (`ConfidentialSaleToken`, ERC-7984) and refunds (`cUSDCMock`, ERC-7984) settle confidentially in one atomic transaction. **If the data were public, the sealed-bid mechanism would collapse.**
+**CipherBid eliminates all three by math.** Using Fully Homomorphic Encryption (Zama FHEVM v0.14), every bidder's deposit (`cUSDCMock`) and maximum price per token are encrypted in the browser before touching BNB Chain. **v3 discovers the uniform clearing price inside FHE** over an 8-tick ladder, so the seller can no longer pick or override the price after bidding closes. Settlement—price qualification, supply-capped allocation, exact cost, and refunds—runs homomorphically on encrypted `euint64` state. Both the launch token (`ConfidentialSaleToken`, ERC-7984) and refunds (`cUSDCMock`, ERC-7984) settle confidentially. **If the data were public, the sealed-bid mechanism would collapse.**
 
 ---
 
@@ -26,8 +26,10 @@ Standard on-chain token sales expose every bid size and price in the public memp
 | Token Allocation (`bid.allocatedTokens`) | `euint64` (ERC-7984) | **Encrypted** | Bidder only (`FHE.allow`) | Private token delivery on `claim()` |
 | Actual Spend (`bid.actualCost`) | `euint64` | **Encrypted** | Bidder only (`FHE.allow`) | Keeps individual fill size private |
 | Excess / Losing Refund (`bid.refund`) | `euint64` (ERC-7984) | **Encrypted** | Bidder only (`FHE.allow`) | 100% private `cUSDCMock` refund |
+| Encrypted demand at each ladder tick | `euint64[8]` | **Encrypted** | Contract only | Builds the confidential demand curve used for clearing |
+| Uniform clearing price | `euint64` → KMS proof | **Public after discovery** | Everyone | Highest tick whose demand still fills supply; seller cannot override |
 | Aggregate Totals (`totalRaised`, `totalSold`) | `euint64` → KMS proof | **Aggregate Only (Post-Settlement)** | Public via `FHE.makePubliclyDecryptable` + `FHE.checkSignatures` | Verifiable final sale outcome without leaking any individual bid |
-| Sale Config (`title`, `supply`, `reservePrice`, `endTime`) | Plaintext | **Public** | Everyone | Transparent, auditable sale rules |
+| Sale Config (`title`, `supply`, `reservePrice`, `priceTickSize`, `endTime`) | Plaintext | **Public** | Everyone | Transparent, auditable sale rules |
 
 ---
 
@@ -43,12 +45,13 @@ Standard on-chain token sales expose every bid size and price in the public memp
                                 ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                 ConfidentialSealedBidSale.sol (ZamaBscConfig)           │
-│  • State Machine: Open → Closed → Settling → Settled                    │
+│  • State Machine: Open → Closed → Discovering → Settling → Settled     │
 │  • submitBid(): FHE.fromExternal + anti-whale FHE.min + ERC-7984 pull   │
+│  • 8-tick FHE demand curve → KMS-locked uniform clearing price          │
 │  • settleSale() / settleBatch(): HCU-optimized scalar euint64 math      │
 │  • finalizePublicTotals(): FHE.checkSignatures on aggregate totals      │
 │  • claim(): Atomic confidential CBR allocation + cUSDCMock refund       │
-│  • withdrawProceeds(): Seller claims confidential cUSDCMock + unsold    │
+│  • Isolated seller withdrawals: cUSDC proceeds vs unsold CBR            │
 └───────────────┬─────────────────────────────────────────┬───────────────┘
                 │ ERC-7984 (allowTransient)               │ ERC-7984
                 ▼                                         ▼
@@ -64,13 +67,15 @@ Standard on-chain token sales expose every bid size and price in the public memp
 ## 4. Security & HCU Engineering
 
 - **Solvent ERC-7984 Escrow (C-1):** `createSale()` captures the *actual* `euint64` handle returned by `saleToken.confidentialTransferFrom()` into `fundedTokens` and derives settlement supply (`remainingWhole`) and `unsoldTokens` strictly from `fundedTokens`. Rejects `saleToken == paymentToken`, past `endTime`, and stale `startTime`, eliminating zero-capital cross-sale drains.
-- **Zero Permanent Fund Lock (H-1):** Once `beginSettlement()` locks `clearingPrice`, `settleBatch()` is permissionless so no seller can stall settlement. If any sale remains unsettled more than `7 days` past `endTime`, anyone can call `cancelUnsettledSale()` to unlock 100% confidential `cUSDCMock` refunds (+ optional `bidBondWei`).
+- **Trustless FHE clearing (v3):** After close, anyone can accumulate encrypted demand on 8 public ticks (`reserve + i * priceTickSize`). The contract selects the highest tick whose demand still covers funded whole supply (or the reserve if undersubscribed). Because `FHE.div` only accepts a plaintext divisor, the encrypted tick is published and locked with `FHE.checkSignatures`. The seller cannot pass in a different price.
+- **Zero Permanent Fund Lock (H-1):** Clearing discovery, KMS lock, and `settleBatch()` are permissionless so no seller can stall settlement. If any sale remains unsettled more than `7 days` past `endTime`, anyone can call `cancelUnsettledSale()` to unlock 100% confidential `cUSDCMock` refunds (+ optional `bidBondWei`).
+- **Isolated seller withdrawals (v3):** `withdrawPaymentProceeds()` and `withdrawUnsoldTokens()` are independent, so a reverting sale token cannot block the seller's cUSDC payout.
 - **Optional Anti-Sybil Bid Bond (H-2):** Sellers may set an optional refundable native `bidBondWei` (`0` for frictionless testnet sales), refunded cleanly on `claim()` or `claimRefund()`.
 - **Isolated Refund Path (M-1):** `claimRefund()` and `claimTokens()` track independent state flags, and one-click `claim()` delivers `cUSDCMock` refunds first with `try/catch` around `saleToken` delivery—so a broken or malicious launch token can never trap bidder funds.
 - **Fair Randomized Settlement Order (M-2):** `_initSettlement()` derives a deterministic pseudo-random `settlementOffset` from `block.prevrandao` + `blockhash(block.number - 1)`, eliminating index-0 FIFO sniping at zero extra FHE HCU cost.
 - **3-Bidder k-Anonymity Gate (M-3):** Aggregate totals (`totalRaised`, `totalSold`) are only marked publicly decryptable when `bidderCount >= 3`, preventing deduction of individual fills in 1–2 bidder sales.
 - **Strict FHE ACL Hygiene & Supply Cap (M-4):** Every individual bid handle is granted **only** to `address(this)` and the bidder (`FHE.allow`). `ConfidentialSaleToken` tracks `_mintedSupply` against `type(uint64).max` and provides a capped testnet `faucetMint()` (≤ 1M CBR/call) so any judge can test the full sale lifecycle.
-- **HCU-Safe Scalar `euint64` Math:** Single-tx `settleSale()` is capped at `<= 8` bidders (`UsePaginatedSettlement` directs larger sales to `beginSettlement()` + `settleBatch()`), avoiding `HCUTransactionDepthLimitExceeded`.
+- **HCU-Safe Scalar `euint64` Math:** Demand batches are capped at `MAX_DEMAND_BATCH = 2` (8 ticks × per-bidder `euint64` div). Single-tx `settleSale()` is capped at `<= 6` bidders because settlement HCU depth grows with the sequential remaining-supply chain. Larger sales use permissionless `accumulateDemandBatch()` + `settleBatch()`.
 ---
 
 ## 5. Verified BSC Testnet Infrastructure (Chain 97)
@@ -90,7 +95,7 @@ Standard on-chain token sales expose every bid size and price in the public memp
 ## 6. Local Build & Automated FHEVM Test Suite
 
 ```bash
-# Install contract dependencies & run all 7 FHEVM tests
+# Install contract dependencies & run the v3 FHEVM test suite
 npm install
 npx hardhat test
 
@@ -108,4 +113,6 @@ npm run build
    npm run deploy:bscTestnet
    ```
    This deploys `ConfidentialSaleToken` + `ConfidentialSealedBidSale` wired to live `cUSDCMock`, creates Genesis Sale #0, and writes `frontend/src/config/deployment.json`.
-3. Rebuild `frontend/` (`cd frontend && npm run build`) and deploy to Render using the included `render.yaml` (which automatically sets the required `COOP`/`COEP` headers for Zama's browser WASM runtime).
+3. Rebuild `frontend/` (`cd frontend && npm run build`) and deploy to Render using the included `render.yaml` (COOP/COEP plus a CSP compatible with Zama FHEVM WASM, wallet RPCs, and the testnet relayer).
+
+> **Note:** `main` remains the live v2 demo. This v3 branch is not deployed to BSC Testnet; verification is local Hardhat FHEVM only.

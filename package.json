@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "CipherBid — Confidential Sealed-Bid Token Sale on BNB Smart Chain Testnet using Zama FHEVM v0.14",
+  "description": "CipherBid v3 — Trustless FHE sealed-bid token sale launchpad on BNB Smart Chain Testnet using Zama FHEVM v0.14",
   "scripts": {
     "compile": "hardhat compile",
     "test": "hardhat test",
