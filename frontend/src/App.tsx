@@ -23,6 +23,7 @@ import {
   createPublicClient,
   createWalletClient,
   custom,
+  fallback,
   http,
   type Abi,
   type PublicClient,
@@ -35,7 +36,9 @@ import {
   BSCSCAN_BASE,
   BSC_TESTNET_CHAIN_ID,
   BSC_TESTNET_RPC_URL,
+  BSC_TESTNET_RPC_URLS,
   CUSDC_MOCK_ABI,
+  MAX_DEMAND_BATCH,
   MAX_SINGLE_TX_SETTLE,
   SALE_TOKEN_ABI,
   SEALED_BID_SALE_ABI,
@@ -50,6 +53,8 @@ import {
   shortHandle,
 } from "./config/contracts";
 import {
+  decryptPublicClearingPriceWithProof,
+  decryptPublicFillRatioWithProof,
   decryptPublicTotalsWithProof,
   decryptUserHandles,
   encryptSealedBid,
@@ -74,13 +79,22 @@ interface SaleView {
   endTime: bigint;
   maxBidders: number;
   bidBondWei: bigint;
+  priceTickSize: bigint;
   clearingPrice: bigint;
   settlementOffset: number;
+  demandCount: bigint;
   settledCount: bigint;
-  status: number; // 0 Open, 1 Closed, 2 Settling, 3 Settled, 4 Cancelled
-  proceedsWithdrawn: boolean;
+  status: number; // 0 Open, 1 Closed, 2 Discovering, 3 Settling, 4 Settled, 5 Cancelled
+  paymentProceedsWithdrawn: boolean;
+  unsoldTokensWithdrawn: boolean;
   publicTotalsEnabled: boolean;
   publicTotalsFinalized: boolean;
+  clearingComputed: boolean;
+  fillRatioFinalized: boolean;
+  proRataEnabled: boolean;
+  independentFills: boolean;
+  clearFillDemand: bigint;
+  clearFillSupply: bigint;
   clearTotalRaised: bigint;
   clearTotalSold: bigint;
   bidderCount: bigint;
@@ -118,6 +132,7 @@ declare global {
 const STATUS_LABELS = [
   "Open for Sealed Bids",
   "Bidding Closed",
+  "Discovering FHE Clearing Price",
   "Settling Batches",
   "Settled",
   "Cancelled (Refunds Open)",
@@ -158,7 +173,6 @@ export default function App() {
   // Form inputs
   const [bidAmountInput, setBidAmountInput] = useState("250");
   const [maxPriceInput, setMaxPriceInput] = useState("1.00");
-  const [clearingPriceInput, setClearingPriceInput] = useState("0.75");
 
   // Feedback
   const [busyStep, setBusyStep] = useState<string | null>(null);
@@ -170,7 +184,7 @@ export default function App() {
     () =>
       createPublicClient({
         chain: bscTestnet,
-        transport: http(BSC_TESTNET_RPC_URL),
+        transport: fallback(BSC_TESTNET_RPC_URLS.map((url) => http(url))),
       }),
     []
   );
@@ -198,6 +212,12 @@ export default function App() {
       skipSimulate?: boolean;
     }) => {
       if (!walletClient || !address) throw new Error("Wallet not connected.");
+      if (!window.ethereum) throw new Error("No browser wallet found.");
+      const hexChain = (await window.ethereum.request({ method: "eth_chainId" })) as string;
+      const liveChainId = parseInt(hexChain, 16);
+      if (liveChainId !== BSC_TESTNET_CHAIN_ID) {
+        throw new Error("Switch to BNB Smart Chain Testnet (Chain 97) before sending a transaction.");
+      }
       if (!params.skipSimulate) {
         await publicClient.simulateContract({
           account: address,
@@ -319,10 +339,33 @@ export default function App() {
   useEffect(() => {
     const eth = window.ethereum;
     if (!eth?.on) return;
+    const resetWalletUi = () => {
+      setAddress(null);
+      setWalletClient(null);
+      setUsdcBalance(0n);
+      setHasCUsdcHandle(false);
+      setCUsdcBalanceClear(null);
+      setMyBidHandles(null);
+      setMyBidClear(null);
+    };
     const onAccounts = (accs: unknown) => {
       const list = accs as `0x${string}`[];
-      setAddress(list[0] ?? null);
+      const next = list[0] ?? null;
+      if (!next) {
+        resetWalletUi();
+        return;
+      }
+      setAddress(next);
+      setWalletClient(
+        createWalletClient({
+          chain: bscTestnet,
+          transport: custom(window.ethereum!),
+        })
+      );
+      setUsdcBalance(0n);
+      setHasCUsdcHandle(false);
       setCUsdcBalanceClear(null);
+      setMyBidHandles(null);
       setMyBidClear(null);
     };
     const onChain = (hexId: unknown) => {
@@ -426,6 +469,10 @@ export default function App() {
 
   const handleShieldUsdc = async () => {
     if (!address) return;
+    if (usdcBalance === 0n) {
+      showToast("err", "Mint free test USDC before shielding into private cUSDC.");
+      return;
+    }
     setBusyStep("shield");
     try {
       const amount = usdcBalance >= 500n * TOKEN_UNIT ? 500n * TOKEN_UNIT : usdcBalance;
@@ -508,8 +555,8 @@ export default function App() {
   );
   const canEmergencyCancel = Boolean(
     activeSale &&
-      activeSale.status !== 3 &&
       activeSale.status !== 4 &&
+      activeSale.status !== 5 &&
       BigInt(nowSec) > activeSale.endTime + SETTLEMENT_TIMEOUT_SEC
   );
 
@@ -661,7 +708,7 @@ export default function App() {
         args: [activeSale.id],
       });
       await refreshData();
-      showToast("ok", "Sale closed! Seller can now run private FHE settlement.");
+      showToast("ok", "Sale closed! Anyone can now run trustless FHE clearing-price discovery.");
     } catch (err) {
       showToast("err", formatWalletError(err));
     } finally {
@@ -669,70 +716,165 @@ export default function App() {
     }
   };
 
-  const handleSettleSale = async () => {
+  const handleDiscoverAndSettle = async () => {
     if (!contractReady || !activeSale) return;
-    const cp = parseMicroStrict(clearingPriceInput);
-    if (cp === null || cp < activeSale.reservePrice) {
-      showToast("err", `Clearing price must be at least $${formatMicro(activeSale.reservePrice)}.`);
-      return;
-    }
     const saleAddr = ADDRESSES.saleContract as `0x${string}`;
     setBusyStep("settle");
     try {
-      if (activeSale.bidderCount <= MAX_SINGLE_TX_SETTLE) {
-        showToast("info", "Running homomorphic FHE settlement on encrypted bids...");
-        await sendAndVerifyTx({
-          contractAddress: saleAddr,
-          abi: SEALED_BID_SALE_ABI as unknown as Abi,
-          functionName: "settleSale",
-          args: [activeSale.id, cp],
-        });
-      } else {
-        showToast("info", "Starting paginated FHE settlement (>8 bidders)...");
-        await sendAndVerifyTx({
-          contractAddress: saleAddr,
-          abi: SEALED_BID_SALE_ABI as unknown as Abi,
-          functionName: "beginSettlement",
-          args: [activeSale.id, cp],
-        });
-        let settled = 0n;
-        const batchSize = 4n;
-        while (settled < activeSale.bidderCount) {
-          showToast(
-            "info",
-            `Settling encrypted batch (${String(settled)}/${String(activeSale.bidderCount)})...`
-          );
+      if (activeSale.status === 1) {
+        if (activeSale.bidderCount === 0n) {
+          showToast("info", "No bids submitted — settling at the reserve price...");
           await sendAndVerifyTx({
             contractAddress: saleAddr,
             abi: SEALED_BID_SALE_ABI as unknown as Abi,
-            functionName: "settleBatch",
-            args: [activeSale.id, batchSize],
+            functionName: "beginClearing",
+            args: [activeSale.id],
           });
-          settled += batchSize;
+          await refreshData();
+          showToast("ok", "0-bidder sale settled at the reserve price.");
+          return;
+        }
+
+        if (activeSale.bidderCount <= MAX_DEMAND_BATCH) {
+          showToast("info", "Discovering the uniform clearing price inside Zama FHE...");
+          await sendAndVerifyTx({
+            contractAddress: saleAddr,
+            abi: SEALED_BID_SALE_ABI as unknown as Abi,
+            functionName: "discoverClearing",
+            args: [activeSale.id],
+          });
+        } else {
+          showToast("info", "Starting batched FHE demand discovery...");
+          await sendAndVerifyTx({
+            contractAddress: saleAddr,
+            abi: SEALED_BID_SALE_ABI as unknown as Abi,
+            functionName: "beginClearing",
+            args: [activeSale.id],
+          });
+          let demand = 0n;
+          while (demand < activeSale.bidderCount) {
+            showToast(
+              "info",
+              `Accumulating encrypted demand (${String(demand)}/${String(activeSale.bidderCount)})...`
+            );
+            await sendAndVerifyTx({
+              contractAddress: saleAddr,
+              abi: SEALED_BID_SALE_ABI as unknown as Abi,
+              functionName: "accumulateDemandBatch",
+              args: [activeSale.id, MAX_DEMAND_BATCH],
+            });
+            demand += MAX_DEMAND_BATCH;
+          }
+          await sendAndVerifyTx({
+            contractAddress: saleAddr,
+            abi: SEALED_BID_SALE_ABI as unknown as Abi,
+            functionName: "computeClearingPrice",
+            args: [activeSale.id],
+          });
         }
       }
-      await refreshData();
-      showToast("ok", "Sale settled privately! Bidders can now reveal and claim their results.");
-    } catch (err) {
-      showToast("err", formatWalletError(err));
-    } finally {
-      setBusyStep(null);
-    }
-  };
 
-  const handleContinueBatch = async () => {
-    if (!contractReady || !activeSale) return;
-    setBusyStep("settleBatch");
-    try {
-      showToast("info", "Processing next encrypted settlement batch...");
-      await sendAndVerifyTx({
-        contractAddress: ADDRESSES.saleContract as `0x${string}`,
-        abi: SEALED_BID_SALE_ABI as unknown as Abi,
-        functionName: "settleBatch",
-        args: [activeSale.id, 4n],
+      const latest = await publicClient.readContract({
+        address: saleAddr,
+        abi: SEALED_BID_SALE_ABI,
+        functionName: "getSale",
+        args: [activeSale.id],
       });
+
+      if (latest.status === 2 && latest.clearingComputed && latest.clearingPrice === 0n) {
+        showToast("info", "Fetching KMS proof for the FHE-discovered clearing price...");
+        const clearingHandle = await publicClient.readContract({
+          address: saleAddr,
+          abi: SEALED_BID_SALE_ABI,
+          functionName: "getEncryptedClearingPrice",
+          args: [activeSale.id],
+        });
+        const proof = await decryptPublicClearingPriceWithProof({
+          publicClient,
+          clearingPriceHandle: clearingHandle,
+        });
+        await sendAndVerifyTx({
+          contractAddress: saleAddr,
+          abi: SEALED_BID_SALE_ABI as unknown as Abi,
+          functionName: "finalizeClearingPrice",
+          args: [activeSale.id, proof.clearClearingPrice, proof.decryptionProof],
+        });
+      }
+
+      const afterLock = await publicClient.readContract({
+        address: saleAddr,
+        abi: SEALED_BID_SALE_ABI,
+        functionName: "getSale",
+        args: [activeSale.id],
+      });
+
+      if (
+        afterLock.status === 2 &&
+        afterLock.clearingPrice > 0n &&
+        !afterLock.fillRatioFinalized &&
+        activeSale.bidderCount >= 3n
+      ) {
+        showToast("info", "Fetching KMS proof for the aggregate fill ratio (3+ bidder k-anonymity)...");
+        const [fillDemandHandle, fillSupplyHandle] = await publicClient.readContract({
+          address: saleAddr,
+          abi: SEALED_BID_SALE_ABI,
+          functionName: "getEncryptedFillRatioInputs",
+          args: [activeSale.id],
+        });
+        const fillProof = await decryptPublicFillRatioWithProof({
+          publicClient,
+          fillDemandHandle,
+          fillSupplyHandle,
+        });
+        await sendAndVerifyTx({
+          contractAddress: saleAddr,
+          abi: SEALED_BID_SALE_ABI as unknown as Abi,
+          functionName: "finalizeFillRatio",
+          args: [
+            activeSale.id,
+            fillProof.clearFillDemand,
+            fillProof.clearFillSupply,
+            fillProof.decryptionProof,
+          ],
+        });
+      }
+
+      const afterFill = await publicClient.readContract({
+        address: saleAddr,
+        abi: SEALED_BID_SALE_ABI,
+        functionName: "getSale",
+        args: [activeSale.id],
+      });
+
+      if (afterFill.status === 3) {
+        if (activeSale.bidderCount <= MAX_SINGLE_TX_SETTLE) {
+          showToast("info", "Settling encrypted bids at the locked clearing price...");
+          await sendAndVerifyTx({
+            contractAddress: saleAddr,
+            abi: SEALED_BID_SALE_ABI as unknown as Abi,
+            functionName: "settleSale",
+            args: [activeSale.id],
+          });
+        } else {
+          let settled = afterFill.settledCount;
+          while (settled < activeSale.bidderCount) {
+            showToast(
+              "info",
+              `Settling encrypted batch (${String(settled)}/${String(activeSale.bidderCount)})...`
+            );
+            await sendAndVerifyTx({
+              contractAddress: saleAddr,
+              abi: SEALED_BID_SALE_ABI as unknown as Abi,
+              functionName: "settleBatch",
+              args: [activeSale.id, MAX_SINGLE_TX_SETTLE],
+            });
+            settled += MAX_SINGLE_TX_SETTLE;
+          }
+        }
+      }
+
       await refreshData();
-      showToast("ok", "Settlement batch processed!");
+      showToast("ok", "Sale settled privately at the trustless FHE clearing price!");
     } catch (err) {
       showToast("err", formatWalletError(err));
     } finally {
@@ -760,12 +902,32 @@ export default function App() {
     }
   };
 
-  const handleWithdrawProceeds = async () => {
+  const handleWithdrawPayment = async () => {
     if (!contractReady || !activeSale) return;
-    setBusyStep("withdraw");
+    setBusyStep("withdrawPay");
     try {
-      const fn = activeSale.status === 4 ? "withdrawCancelledTokens" : "withdrawProceeds";
-      showToast("info", "Withdrawing encrypted proceeds & unsold tokens...");
+      showToast("info", "Withdrawing confidential cUSDC sale proceeds...");
+      await sendAndVerifyTx({
+        contractAddress: ADDRESSES.saleContract as `0x${string}`,
+        abi: SEALED_BID_SALE_ABI as unknown as Abi,
+        functionName: "withdrawPaymentProceeds",
+        args: [activeSale.id],
+      });
+      await refreshData();
+      showToast("ok", "cUSDC proceeds withdrawn to the seller wallet.");
+    } catch (err) {
+      showToast("err", formatWalletError(err));
+    } finally {
+      setBusyStep(null);
+    }
+  };
+
+  const handleWithdrawUnsold = async () => {
+    if (!contractReady || !activeSale) return;
+    setBusyStep("withdrawUnsold");
+    try {
+      const fn = activeSale.status === 5 ? "withdrawCancelledTokens" : "withdrawUnsoldTokens";
+      showToast("info", "Withdrawing unsold confidential launch tokens...");
       await sendAndVerifyTx({
         contractAddress: ADDRESSES.saleContract as `0x${string}`,
         abi: SEALED_BID_SALE_ABI as unknown as Abi,
@@ -773,7 +935,7 @@ export default function App() {
         args: [activeSale.id],
       });
       await refreshData();
-      showToast("ok", "Withdrawn cleanly to seller wallet!");
+      showToast("ok", "Unsold launch tokens returned to the seller wallet.");
     } catch (err) {
       showToast("err", formatWalletError(err));
     } finally {
@@ -870,6 +1032,7 @@ export default function App() {
           end,
           params.maxBidders,
           0n, // bidBondWei = 0
+          0n, // priceTickSize = 0 -> reservePrice / 4
         ],
       });
       await refreshData();
@@ -959,8 +1122,9 @@ export default function App() {
             <p className="mt-3 text-sm leading-relaxed text-slate-300 sm:text-base">
               Place your token sale bid with complete privacy. Your dollar amount and maximum price
               are encrypted right inside your browser—so bots, whales, and even the seller can
-              never peek at your bid. Everyone who qualifies pays the exact same fair price, and
-              any unused funds come straight back to you privately.
+              never peek at your bid. CipherBid v3 discovers the uniform clearing price inside
+              Zama FHE, so the seller cannot pick or override it. Everyone who qualifies pays the
+              same fair price, and unused funds come straight back privately.
             </p>
             {contractReady && (
               <div className="mt-4 flex flex-wrap gap-2 text-[11px]">
@@ -1191,14 +1355,25 @@ export default function App() {
                       </div>
                     )}
 
-                    {activeSale.status === 3 && !activeSale.publicTotalsEnabled && (
+                    {activeSale.status >= 3 && activeSale.clearingPrice > 0n && (
+                      <div className="mt-4 rounded-xl border border-amber-400/25 bg-amber-400/10 px-4 py-2.5 text-xs text-amber-100">
+                        Trustless FHE clearing price locked at ${formatMicro(activeSale.clearingPrice)} per CBR. The seller cannot override this tick.
+                        {activeSale.proRataEnabled
+                          ? ` Oversubscribed: qualifying bids fill pro-rata at ${String(activeSale.clearFillSupply)}/${String(activeSale.clearFillDemand)} of each order.`
+                          : activeSale.independentFills
+                          ? " Undersubscribed or exact fill: every qualifying bid receives 100%."
+                          : " Fewer than 3 bidders: demand stays private and fills use the encrypted fallback."}
+                      </div>
+                    )}
+
+                    {activeSale.status === 4 && !activeSale.publicTotalsEnabled && (
                       <div className="mt-4 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
                         Aggregate totals kept private (k-anonymity protection requires ≥ 3 bidders so individual fills cannot be deduced).
                       </div>
                     )}
 
                     {/* Permissionless Close / Continue Settlement / Emergency Cancel actions */}
-                    {address && chainId === 97 && (canCloseSale || activeSale.status === 2 || canEmergencyCancel) && (
+                    {address && chainId === 97 && (canCloseSale || activeSale.status === 1 || activeSale.status === 2 || activeSale.status === 3 || canEmergencyCancel) && (
                       <div className="mt-4 flex flex-wrap gap-2 border-t border-slate-800 pt-4">
                         {canCloseSale && (
                           <button
@@ -1209,13 +1384,17 @@ export default function App() {
                             {busyStep === "close" ? "Closing..." : "Close Bidding Window"}
                           </button>
                         )}
-                        {activeSale.status === 2 && (
+                        {(activeSale.status === 1 || activeSale.status === 2 || activeSale.status === 3) && (
                           <button
-                            onClick={handleContinueBatch}
+                            onClick={handleDiscoverAndSettle}
                             disabled={busyStep !== null}
                             className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
                           >
-                            Continue Settlement ({String(activeSale.settledCount)}/{String(activeSale.bidderCount)})
+                            {busyStep === "settle"
+                              ? "Running FHE clearing..."
+                              : activeSale.status === 3
+                              ? `Continue Settlement (${String(activeSale.settledCount)}/${String(activeSale.bidderCount)})`
+                              : "Discover Clearing Price & Settle"}
                           </button>
                         )}
                         {canEmergencyCancel && (
@@ -1365,7 +1544,7 @@ export default function App() {
                                 : shortHandle(myBidHandles.maxPrice)}
                             </span>
                           </div>
-                          {activeSale.status === 3 && (
+                          {activeSale.status === 4 && (
                             <>
                               <div className="my-2 border-t border-slate-800" />
                               <div className="flex items-center justify-between">
@@ -1390,7 +1569,7 @@ export default function App() {
 
                         <button
                           onClick={handleRevealMyBid}
-                          disabled={busyStep !== null}
+                          disabled={busyStep !== null || chainId !== 97}
                           className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-400/35 bg-emerald-500/10 px-4 py-2.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
                         >
                           {busyStep === "revealBid" ? (
@@ -1401,13 +1580,14 @@ export default function App() {
                           Reveal My Private Numbers
                         </button>
 
-                        {activeSale.status === 3 && (
+                        {activeSale.status === 4 && (
                           <div className="space-y-2">
                             <button
                               onClick={handleClaim}
                               disabled={
                                 (myBidHandles.tokensClaimed && myBidHandles.refundClaimed) ||
-                                busyStep !== null
+                                busyStep !== null ||
+                                chainId !== 97
                               }
                               className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
                             >
@@ -1423,7 +1603,7 @@ export default function App() {
                             {!myBidHandles.refundClaimed && (
                               <button
                                 onClick={handleClaimRefundOnly}
-                                disabled={busyStep !== null}
+                                disabled={busyStep !== null || chainId !== 97}
                                 className="w-full rounded-xl border border-slate-700 bg-slate-900/70 px-3 py-2 text-[11px] font-medium text-slate-300 hover:border-emerald-400/40 hover:text-emerald-200 disabled:opacity-45"
                               >
                                 Claim cUSDC Refund Only (Isolated)
@@ -1432,10 +1612,10 @@ export default function App() {
                           </div>
                         )}
 
-                        {activeSale.status === 4 && (
+                        {activeSale.status === 5 && (
                           <button
                             onClick={handleClaimRefundOnly}
-                            disabled={myBidHandles.refundClaimed || busyStep !== null}
+                            disabled={myBidHandles.refundClaimed || busyStep !== null || chainId !== 97}
                             className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
                           >
                             {myBidHandles.refundClaimed
@@ -1455,64 +1635,62 @@ export default function App() {
                         Seller Settlement Controls
                       </div>
                       <p className="mt-1 text-xs text-slate-400">
-                        Manage settlement, KMS aggregate publishing, and confidential proceeds withdrawal.
+                        Clearing is discovered inside FHE. You cannot pick or override the uniform price.
                       </p>
 
                       <div className="mt-4 space-y-3">
-                        {activeSale.status === 1 && (
-                          <div className="space-y-2.5">
-                            <label className="block text-xs text-slate-300">
-                              Fair Clearing Price ($ per CBR)
-                            </label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              value={clearingPriceInput}
-                              onChange={(e) => setClearingPriceInput(e.target.value)}
-                              className="w-full rounded-xl border border-slate-700 bg-slate-950/75 px-3.5 py-2 font-mono text-sm text-white"
-                            />
-                            <button
-                              onClick={handleSettleSale}
-                              disabled={busyStep !== null}
-                              className="w-full rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
-                            >
-                              {busyStep === "settle"
-                                ? "Settling..."
-                                : activeSale.bidderCount > MAX_SINGLE_TX_SETTLE
-                                ? "Run Paginated FHE Settlement"
-                                : "Run Private FHE Settlement"}
-                            </button>
-                          </div>
+                        {(activeSale.status === 1 || activeSale.status === 2 || activeSale.status === 3) && (
+                          <button
+                            onClick={handleDiscoverAndSettle}
+                            disabled={busyStep !== null || chainId !== 97}
+                            className="w-full rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+                          >
+                            {busyStep === "settle"
+                              ? "Running FHE clearing..."
+                              : "Discover Clearing Price & Settle"}
+                          </button>
                         )}
 
-                        {activeSale.status === 3 &&
+                        {activeSale.status === 4 &&
                           activeSale.publicTotalsEnabled &&
                           !activeSale.publicTotalsFinalized && (
                             <button
                               onClick={handleFinalizePublicTotals}
-                              disabled={busyStep !== null}
+                              disabled={busyStep !== null || chainId !== 97}
                               className="w-full rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
                             >
                               Publish Verified Aggregate Totals (KMS)
                             </button>
                           )}
 
-                        {(activeSale.status === 3 || activeSale.status === 4) &&
-                          !activeSale.proceedsWithdrawn && (
-                            <button
-                              onClick={handleWithdrawProceeds}
-                              disabled={busyStep !== null}
-                              className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-                            >
-                              {activeSale.status === 4
-                                ? "Withdraw Escrowed CBR Tokens"
-                                : "Withdraw Private Proceeds & Unsold Tokens"}
-                            </button>
-                          )}
+                        {activeSale.status === 4 && !activeSale.paymentProceedsWithdrawn && (
+                          <button
+                            onClick={handleWithdrawPayment}
+                            disabled={busyStep !== null || chainId !== 97}
+                            className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                          >
+                            Withdraw Private cUSDC Proceeds
+                          </button>
+                        )}
 
-                        {activeSale.proceedsWithdrawn && (
+                        {((activeSale.status === 4 && !activeSale.unsoldTokensWithdrawn) ||
+                          (activeSale.status === 5 && !activeSale.unsoldTokensWithdrawn)) && (
+                          <button
+                            onClick={handleWithdrawUnsold}
+                            disabled={busyStep !== null || chainId !== 97}
+                            className="w-full rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+                          >
+                            {activeSale.status === 5
+                              ? "Withdraw Escrowed CBR Tokens"
+                              : "Withdraw Unsold CBR Tokens"}
+                          </button>
+                        )}
+
+                        {activeSale.status === 4 &&
+                          activeSale.paymentProceedsWithdrawn &&
+                          activeSale.unsoldTokensWithdrawn && (
                           <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-center text-xs text-emerald-300">
-                            Seller proceeds &amp; unsold tokens withdrawn.
+                            Seller cUSDC proceeds and unsold tokens withdrawn.
                           </div>
                         )}
                       </div>
@@ -1548,7 +1726,7 @@ export default function App() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Shield className="h-3.5 w-3.5 text-emerald-400" />
-            <span>CipherBid — Confidential Sealed-Bid Token Sales powered by Zama FHEVM v0.14</span>
+            <span>CipherBid v3 — Trustless FHE sealed-bid sales powered by Zama FHEVM v0.14</span>
           </div>
           <span>BNB Smart Chain Testnet (Chain 97) • ERC-7984 cUSDCMock</span>
         </div>

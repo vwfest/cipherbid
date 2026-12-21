@@ -53,7 +53,8 @@ export function CreateSalePanel({
           <p className="mt-1 text-xs text-slate-400">
             Open to any connected wallet on BNB Testnet: mints free testnet CBR via{" "}
             <span className="font-mono text-slate-300">faucetMint</span>, approves escrow, and
-            opens sealed-bid bidding immediately.
+            opens sealed-bid bidding immediately. After close, CipherBid discovers the uniform
+            clearing price on an 8-tick FHE ladder starting at your reserve.
           </p>
         </div>
         <Shield className="h-5 w-5 shrink-0 text-amber-400" />

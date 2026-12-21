@@ -32,6 +32,34 @@ const MATRIX_ROWS = [
     why: "Isolated claimRefund() ensures losing/partial bids always get private cUSDC back.",
   },
   {
+    field: "Uniform Clearing Price",
+    type: "euint64 → KMS proof",
+    mode: "public" as const,
+    who: "Everyone after FHE discovery",
+    why: "Discovered on an 8-tick ladder inside FHE. The seller cannot pick or override it. FHE.div needs the plaintext tick for settlement.",
+  },
+  {
+    field: "Encrypted Demand at Each Tick",
+    type: "euint64[8]",
+    mode: "encrypted" as const,
+    who: "Nobody (contract-only ACL)",
+    why: "Per-tick demand stays encrypted so individual bids cannot be reverse-engineered from the curve.",
+  },
+  {
+    field: "Aggregate Fill Ratio (supply / demand)",
+    type: "euint64 → KMS proof",
+    mode: "aggregate" as const,
+    who: "Everyone (only if ≥ 3 bidders)",
+    why: "Needed because FHE.div requires a plaintext divisor. Never published for 1–2 bidder sales, so a small sale cannot leak an individual's exact order size.",
+  },
+  {
+    field: "Pro-Rata Token Allocation",
+    type: "euint64 (ERC-7984)",
+    mode: "encrypted" as const,
+    who: "Only you (wallet signature)",
+    why: "When a ≥ 3 bidder sale is oversubscribed, every qualifying bidder gets the same floor(desired × supply / demand) share. Rounding dust stays unsold.",
+  },
+  {
     field: "Total Raised & Total Sold",
     type: "euint64 → KMS proof",
     mode: "aggregate" as const,
@@ -39,11 +67,11 @@ const MATRIX_ROWS = [
     why: "3-bidder k-anonymity gate prevents deducing individual fills by subtraction.",
   },
   {
-    field: "Sale Rules, Supply & Timer",
+    field: "Sale Rules, Supply, Ladder & Timer",
     type: "Plaintext",
     mode: "public" as const,
     who: "Everyone",
-    why: "Everyone can verify the rules, reserve price, and 7-day emergency timeout upfront.",
+    why: "Everyone can verify the reserve, tick size, and 7-day emergency timeout upfront.",
   },
 ];
 
@@ -84,8 +112,10 @@ export function ConfidentialityMatrix() {
           </div>
           <ul className="mt-3 space-y-2 text-xs text-slate-300">
             <li>• Bids are encrypted in your browser before touching BNB Chain.</li>
-            <li>• Randomized settlement offset + isolated refunds + 7-day emergency cancel protection.</li>
-            <li>• 3-bidder k-anonymity gate keeps small sales 100% private end-to-end.</li>
+            <li>• Uniform clearing price is discovered inside FHE—the seller cannot override it.</li>
+            <li>• Isolated refunds, isolated seller withdrawals, and 7-day emergency cancel protection.</li>
+            <li>• 3-bidder k-anonymity gate keeps small-sale aggregate totals and fill ratios private.</li>
+            <li>• Oversubscribed 3+ bidder sales fill pro-rata; rounding dust stays in unsold tokens.</li>
           </ul>
         </div>
       </div>

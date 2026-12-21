@@ -1,13 +1,21 @@
 import deployment from "./deployment.json";
 
 export const BSC_TESTNET_CHAIN_ID = 97;
-export const BSC_TESTNET_RPC_URL = "https://bsc-testnet-dataseed.bnbchain.org";
+export const BSC_TESTNET_RPC_URLS = [
+  "https://bsc-testnet-dataseed.bnbchain.org",
+  "https://bsc-testnet.publicnode.com",
+  "https://bsc-testnet-rpc.publicnode.com",
+  "https://data-seed-prebsc-1-s1.bnbchain.org:8545",
+] as const;
+export const BSC_TESTNET_RPC_URL = BSC_TESTNET_RPC_URLS[0];
 export const BSCSCAN_BASE = "https://testnet.bscscan.com";
 export const BNB_FAUCET_URL = "https://www.bnbchain.org/en/testnet-faucet";
 
 export const MAX_UINT64 = 18_446_744_073_709_551_615n;
 export const SETTLEMENT_TIMEOUT_SEC = 7n * 86400n;
-export const MAX_SINGLE_TX_SETTLE = 8n;
+export const MAX_SINGLE_TX_SETTLE = 4n;
+export const MAX_DEMAND_BATCH = 2n;
+export const PRICE_TICK_COUNT = 8;
 
 export const ADDRESSES = {
   usdcMock: (deployment.usdcMock || "0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC") as `0x${string}`,
@@ -175,13 +183,22 @@ export const SEALED_BID_SALE_ABI = [
           { name: "endTime", type: "uint64" },
           { name: "maxBidders", type: "uint16" },
           { name: "bidBondWei", type: "uint256" },
+          { name: "priceTickSize", type: "uint64" },
           { name: "clearingPrice", type: "uint64" },
           { name: "settlementOffset", type: "uint32" },
+          { name: "demandCount", type: "uint256" },
           { name: "settledCount", type: "uint256" },
           { name: "status", type: "uint8" },
-          { name: "proceedsWithdrawn", type: "bool" },
+          { name: "paymentProceedsWithdrawn", type: "bool" },
+          { name: "unsoldTokensWithdrawn", type: "bool" },
           { name: "publicTotalsEnabled", type: "bool" },
           { name: "publicTotalsFinalized", type: "bool" },
+          { name: "clearingComputed", type: "bool" },
+          { name: "fillRatioFinalized", type: "bool" },
+          { name: "proRataEnabled", type: "bool" },
+          { name: "independentFills", type: "bool" },
+          { name: "clearFillDemand", type: "uint64" },
+          { name: "clearFillSupply", type: "uint64" },
           { name: "clearTotalRaised", type: "uint64" },
           { name: "clearTotalSold", type: "uint64" },
         ],
@@ -239,6 +256,7 @@ export const SEALED_BID_SALE_ABI = [
       { name: "endTime", type: "uint64" },
       { name: "maxBidders", type: "uint16" },
       { name: "bidBondWei", type: "uint256" },
+      { name: "priceTickSize", type: "uint64" },
     ],
     outputs: [{ name: "saleId", type: "uint256" }],
   },
@@ -262,23 +280,88 @@ export const SEALED_BID_SALE_ABI = [
     outputs: [],
   },
   {
-    name: "settleSale",
+    name: "beginClearing",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [],
+  },
+  {
+    name: "discoverClearing",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [],
+  },
+  {
+    name: "accumulateDemandBatch",
     type: "function",
     stateMutability: "nonpayable",
     inputs: [
       { name: "saleId", type: "uint256" },
-      { name: "clearingPrice", type: "uint64" },
+      { name: "batchSize", type: "uint256" },
     ],
     outputs: [],
   },
   {
-    name: "beginSettlement",
+    name: "computeClearingPrice",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [],
+  },
+  {
+    name: "finalizeClearingPrice",
     type: "function",
     stateMutability: "nonpayable",
     inputs: [
       { name: "saleId", type: "uint256" },
-      { name: "clearingPrice", type: "uint64" },
+      { name: "clearClearingPrice", type: "uint64" },
+      { name: "decryptionProof", type: "bytes" },
     ],
+    outputs: [],
+  },
+  {
+    name: "getEncryptedClearingPrice",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [{ name: "", type: "bytes32" }],
+  },
+  {
+    name: "getEncryptedFillRatioInputs",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [
+      { name: "fillDemand", type: "bytes32" },
+      { name: "fillSupply", type: "bytes32" },
+    ],
+  },
+  {
+    name: "finalizeFillRatio",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "saleId", type: "uint256" },
+      { name: "clearFillDemand", type: "uint64" },
+      { name: "clearFillSupply", type: "uint64" },
+      { name: "decryptionProof", type: "bytes" },
+    ],
+    outputs: [],
+  },
+  {
+    name: "getPriceLadder",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [{ name: "ticks", type: "uint64[8]" }],
+  },
+  {
+    name: "settleSale",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "saleId", type: "uint256" }],
     outputs: [],
   },
   {
@@ -332,7 +415,14 @@ export const SEALED_BID_SALE_ABI = [
     outputs: [],
   },
   {
-    name: "withdrawProceeds",
+    name: "withdrawPaymentProceeds",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [],
+  },
+  {
+    name: "withdrawUnsoldTokens",
     type: "function",
     stateMutability: "nonpayable",
     inputs: [{ name: "saleId", type: "uint256" }],
@@ -353,6 +443,7 @@ export const SEALED_BID_SALE_ABI = [
   { type: "error", name: "SaleAlreadyEnded", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "SaleStillActive", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "SaleNotClosed", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "SaleNotDiscovering", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "SaleNotSettling", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "SaleNotSettled", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "SaleNotCancelled", inputs: [{ name: "saleId", type: "uint256" }] },
@@ -360,6 +451,16 @@ export const SEALED_BID_SALE_ABI = [
   { type: "error", name: "SettlementTimeoutNotReached", inputs: [{ name: "saleId", type: "uint256" }, { name: "unlockTime", type: "uint64" }] },
   { type: "error", name: "CannotCancelSale", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "UsePaginatedSettlement", inputs: [{ name: "bidderCount", type: "uint256" }, { name: "maxSingleTx", type: "uint16" }] },
+  { type: "error", name: "UsePaginatedDemand", inputs: [{ name: "bidderCount", type: "uint256" }, { name: "maxDemandBatch", type: "uint16" }] },
+  { type: "error", name: "DemandIncomplete", inputs: [{ name: "saleId", type: "uint256" }, { name: "demandCount", type: "uint256" }, { name: "bidderCount", type: "uint256" }] },
+  { type: "error", name: "ClearingNotComputed", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "ClearingAlreadyComputed", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "ClearingAlreadyFinalized", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "InvalidClearingTick", inputs: [{ name: "clearingPrice", type: "uint64" }] },
+  { type: "error", name: "FillRatioNotReady", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "FillRatioAlreadyFinalized", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "PublicFillRatioDisabled", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "InvalidFillRatio", inputs: [{ name: "clearFillDemand", type: "uint64" }, { name: "clearFillSupply", type: "uint64" }] },
   { type: "error", name: "NotSeller", inputs: [{ name: "caller", type: "address" }] },
   { type: "error", name: "MaxBiddersReached", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "BidAlreadySubmitted", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
@@ -367,8 +468,8 @@ export const SEALED_BID_SALE_ABI = [
   { type: "error", name: "RefundAlreadyClaimed", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
   { type: "error", name: "TokensAlreadyClaimed", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
   { type: "error", name: "AlreadyClaimed", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
-  { type: "error", name: "ProceedsAlreadyWithdrawn", inputs: [{ name: "saleId", type: "uint256" }] },
-  { type: "error", name: "ClearingPriceBelowReserve", inputs: [{ name: "clearingPrice", type: "uint64" }, { name: "reservePrice", type: "uint64" }] },
+  { type: "error", name: "PaymentAlreadyWithdrawn", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "UnsoldAlreadyWithdrawn", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "PublicTotalsDisabled", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "PublicTotalsAlreadyFinalized", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "OperatorNotApproved", inputs: [{ name: "holder", type: "address" }, { name: "operator", type: "address" }] },
@@ -422,8 +523,13 @@ export function formatWalletError(err: unknown): string {
   if (/SaleAlreadyEnded/i.test(raw)) return "Bidding has ended for this sale.";
   if (/SaleNotStarted/i.test(raw)) return "This sale has not opened yet.";
   if (/SaleStillActive/i.test(raw)) return "This sale is still open—wait for the countdown to finish.";
-  if (/ClearingPriceBelowReserve/i.test(raw)) return "Clearing price must be at least the minimum reserve price.";
-  if (/UsePaginatedSettlement/i.test(raw)) return "This sale has more than 8 bidders—use batch settlement.";
+  if (/InvalidClearingTick/i.test(raw)) return "The KMS-verified clearing price must match a published ladder tick.";
+  if (/UsePaginatedSettlement/i.test(raw)) return "This sale has more than 4 bidders—use batch settlement.";
+  if (/FillRatioNotReady/i.test(raw)) return "Lock the KMS-verified fill ratio before settling a 3+ bidder sale.";
+  if (/PublicFillRatioDisabled/i.test(raw)) return "Fill-ratio publication stays disabled for sales with fewer than 3 bidders.";
+  if (/UsePaginatedDemand/i.test(raw)) return "This sale has more than 2 bidders—use batched FHE demand discovery.";
+  if (/DemandIncomplete/i.test(raw)) return "Finish accumulating encrypted demand before computing the clearing price.";
+  if (/ClearingNotComputed/i.test(raw)) return "Compute the encrypted clearing price before locking it with a KMS proof.";
   if (/PublicTotalsDisabled/i.test(raw)) return "Aggregate totals stay private when fewer than 3 bidders participated (k-anonymity protection).";
   if (/SettlementTimeoutNotReached/i.test(raw)) return "Emergency cancel unlocks 7 days after the sale ends if left unsettled.";
   if (/OperatorNotApproved/i.test(raw)) return "Please approve the private token operator step in your wallet first.";

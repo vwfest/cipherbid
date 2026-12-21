@@ -66,6 +66,7 @@ async function main() {
       now + 86400n * 7n,
       64,
       0n, // bidBondWei = 0 (frictionless testnet demo)
+      0n, // priceTickSize = 0 -> defaults to reservePrice / 4
     ],
     { gasPrice }
   );

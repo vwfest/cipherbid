@@ -13,14 +13,23 @@ services:
         name: Cross-Origin-Embedder-Policy
         value: require-corp
       - path: /*
+        name: Cross-Origin-Resource-Policy
+        value: same-origin
+      - path: /*
         name: Referrer-Policy
         value: strict-origin-when-cross-origin
       - path: /*
         name: X-Frame-Options
         value: DENY
       - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
         name: Permissions-Policy
         value: camera=(), microphone=(), geolocation=()
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' blob:; worker-src 'self' blob:; child-src 'self' blob:; connect-src 'self' https://relayer.testnet.zama.org https://*.zama.org https://*.zama.cloud https://bsc-testnet-dataseed.bnbchain.org https://bsc-testnet.publicnode.com https://bsc-testnet-rpc.publicnode.com https://data-seed-prebsc-1-s1.bnbchain.org:8545 https://ethereum-sepolia-rpc.publicnode.com https://*.publicnode.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
     routes:
       - type: rewrite
         source: /*

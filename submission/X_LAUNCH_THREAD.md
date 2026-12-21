@@ -33,8 +33,8 @@ How it works:
 
 1️⃣ Shield USDC → confidential cUSDC (ERC-7984)
 2️⃣ Submit an encrypted bid: amount + max price (euint64)
-3️⃣ Seller sets one fair clearing price
-4️⃣ FHE computes allocations + refunds on-chain
+3️⃣ Contract discovers the clearing price inside FHE (8-tick ladder, KMS-locked) — the seller can't override it
+4️⃣ FHE computes encrypted pro-rata allocations + refunds on-chain
 5️⃣ Claim private CBR tokens + private cUSDC refund
 
 ---
@@ -44,15 +44,17 @@ Built for security:
 
 ✅ Solvent confidential escrow
 ✅ Permissionless batch settlement + 7-day emergency refunds
-✅ Refunds isolated from the sale token
-✅ Randomized settlement order
+✅ Bidder refunds + seller withdrawals isolated from the sale token
+✅ Encrypted pro-rata fills for 3+ bidder oversubscribed sales
+✅ Trustless FHE clearing price (seller can't override)
 ✅ Public totals only with 3+ bidders (k-anonymity)
 ✅ Strict per-bidder FHE access control
 
 ---
 
 **5/**
-🧪 15/15 automated FHE tests passing, including exploit scenarios.
+🧪 20/20 automated FHE tests passing, including exploit scenarios, with CI green.
+🔎 Contracts verified exact-match on Sourcify (BSC Testnet).
 
 Try the live demo on BSC Testnet. No wallet needed for the interactive walkthrough.
 

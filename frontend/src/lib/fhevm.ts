@@ -146,3 +146,33 @@ export async function decryptPublicTotalsWithProof(params: {
     decryptionProof: res.checkSignaturesArgs.decryptionProof as `0x${string}`,
   };
 }
+
+export async function decryptPublicClearingPriceWithProof(params: {
+  publicClient: PublicClient;
+  clearingPriceHandle: `0x${string}`;
+}) {
+  const client = await getFhevmClient(params.publicClient);
+  const res = await client.decryptPublicValuesWithSignatures({
+    encryptedValues: [params.clearingPriceHandle],
+  });
+  return {
+    clearClearingPrice: BigInt(res.clearValues[0].value as bigint),
+    decryptionProof: res.checkSignaturesArgs.decryptionProof as `0x${string}`,
+  };
+}
+
+export async function decryptPublicFillRatioWithProof(params: {
+  publicClient: PublicClient;
+  fillDemandHandle: `0x${string}`;
+  fillSupplyHandle: `0x${string}`;
+}) {
+  const client = await getFhevmClient(params.publicClient);
+  const res = await client.decryptPublicValuesWithSignatures({
+    encryptedValues: [params.fillDemandHandle, params.fillSupplyHandle],
+  });
+  return {
+    clearFillDemand: BigInt(res.clearValues[0].value as bigint),
+    clearFillSupply: BigInt(res.clearValues[1].value as bigint),
+    decryptionProof: res.checkSignaturesArgs.decryptionProof as `0x${string}`,
+  };
+}

@@ -1,6 +1,6 @@
 # CipherBid — 3-Minute Pitch Video Script (180s)
 
-**Format:** Screen recording of https://cipherbid-bsc-testnet-jp1v.onrender.com plus voiceover. Record after the v2 redeploy so the demo shows the hardened contracts.
+**Format:** Screen recording of https://cipherbid-bsc-testnet-jp1v.onrender.com plus voiceover. Record after the v3 rollout so the demo shows the v3 trustless FHE clearing and pro-rata contracts.
 
 ---
 
@@ -37,8 +37,8 @@
 **Voiceover:** "On BscScan you see encrypted handles, not dollars or prices. There's nothing to snipe."
 
 **1:42–1:58 — Close & settle**
-**On screen:** Countdown reaches zero → Close Bidding Window → seller enters clearing price → Run Private FHE Settlement.
-**Voiceover:** "When bidding ends, anyone can close the sale, and the seller settles at one fair clearing price. Bidders below it get a full private refund, and oversubscribed demand is capped fairly."
+**On screen:** Countdown reaches zero → Close Bidding Window → Discover Clearing Price & Settle (FHE demand accumulation across the 8-tick ladder → KMS-locked clearing price → KMS-locked pro-rata fill ratio).
+**Voiceover:** "When bidding ends, anyone can close the sale, and the contract itself discovers one fair clearing price inside FHE, locked with Zama's KMS signatures. The seller can't change it. Bidders below it get a full private refund, and if a sale with three or more bidders is oversubscribed, every qualifying bidder gets the same encrypted pro-rata share."
 
 **1:58–2:10 — Reveal, claim, public totals**
 **On screen:** Reveal My Private Numbers → Claim My Tokens & Private Refund → Publish Verified Aggregate Totals (KMS), if 3+ bidders.
@@ -46,12 +46,12 @@
 
 ---
 
-## 2:10–2:45 — Security Hardening & 15/15 Tests
+## 2:10–2:45 — Security Hardening & 20/20 Tests
 
-**On screen:** Terminal running `npx hardhat test`, scrolling through the 15 passing tests and ending on "15 passing". Overlay bullets: solvent escrow, permissionless batch settlement + 7-day emergency refund, isolated refunds, randomized settlement order, 3-bidder k-anonymity, ACL isolation.
+**On screen:** Terminal running `npx hardhat test`, scrolling through the 20 passing tests and ending on "20 passing", plus the green GitHub Actions CI run. Overlay bullets: trustless FHE clearing price, encrypted pro-rata fills, solvent escrow, permissionless batch settlement + 7-day emergency refund, isolated bidder refunds, isolated seller withdrawals, 3-bidder k-anonymity, ACL isolation, Sourcify exact_match verification.
 
 **Voiceover:**
-"Security comes first. Sale escrow is recorded from the actual tokens received, so an unfunded sale can't drain another sale. Batch settlement is permissionless, and if a seller disappears, anyone can cancel after seven days so bidders recover everything. Refunds are isolated from the sale token, settlement order is randomized, and public totals require at least three bidders. Fifteen of fifteen automated FHE tests pass, including exploit attempts."
+"Security comes first. The clearing price is discovered inside FHE and locked with KMS signatures, so the seller can't pick it. Oversubscribed sales with three or more bidders fill pro-rata, with every allocation still encrypted; smaller sales use a private randomized fallback so no one's order size leaks. Sale escrow is recorded from the actual tokens received, so an unfunded sale can't drain another sale. Settlement is permissionless, and if a seller disappears, anyone can cancel after seven days so bidders recover everything. Bidder refunds and seller withdrawals are isolated from the sale token, and public totals require at least three bidders. Twenty of twenty automated FHE tests pass, including exploit attempts, and the contracts are verified exact-match on Sourcify."
 
 ---
 
