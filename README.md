@@ -81,15 +81,19 @@ Standard on-chain token sales expose every bid size and price in the public memp
 
 ## 5. Verified BSC Testnet Infrastructure (Chain 97)
 
-| Contract | Address |
-| --- | --- |
-| `ConfidentialSealedBidSale` (CipherBid) | [`0x353f68169f4d2f78b441cfa6dea35248a3e71bb2`](https://testnet.bscscan.com/address/0x353f68169f4d2f78b441cfa6dea35248a3e71bb2) |
-| `ConfidentialSaleToken` (CBR, ERC-7984) | [`0x2e5e970b1f7626c4f9ef10a63f4ac415cc81c560`](https://testnet.bscscan.com/address/0x2e5e970b1f7626c4f9ef10a63f4ac415cc81c560) |
-| `cUSDCMock` (ERC-7984 Confidential Wrapper) | `0xbD875FBC6048461f703691793049Da082CeF9e78` |
-| `USDCMock` (Mintable 6-dec Underlying ERC-20) | `0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC` |
-| Zama `BNB_ACL_HOST` | `0x9Adac873Ae2f737AF011f0778305Cff0B220ac36` |
-| Zama `BNB_FHEVM_EXECUTOR` | `0x24f6bBCd97E2FE90E43cb9C32B89A9828d8Ece08` |
-| Zama `BNB_KMS_VERIFIER` | `0x1F7CAD0c05fDED5F988683AdfDB4F242b310cdcB` |
+CipherBid v3 pro-rata deployment (this branch):
+
+| Contract | Address | Source verification |
+| --- | --- | --- |
+| `ConfidentialSealedBidSale` (CipherBid v3, pro-rata) | [`0xF0238914CccF6221897D3e619Abd552C00776DAF`](https://testnet.bscscan.com/address/0xF0238914CccF6221897D3e619Abd552C00776DAF) | [Sourcify `exact_match`](https://repo.sourcify.dev/97/0xF0238914CccF6221897D3e619Abd552C00776DAF) · [deploy tx](https://testnet.bscscan.com/tx/0x9ad334d6ea4f3fbc1d9cc0e06b45dc75ef1ba132df7052208ab06c2f7aa291d9) |
+| `ConfidentialSaleToken` (CBR, ERC-7984) | [`0x2e5e970B1f7626c4f9Ef10A63f4AC415cC81C560`](https://testnet.bscscan.com/address/0x2e5e970B1f7626c4f9Ef10A63f4AC415cC81C560) | [Sourcify `exact_match`](https://repo.sourcify.dev/97/0x2e5e970B1f7626c4f9Ef10A63f4AC415cC81C560) |
+| `cUSDCMock` (ERC-7984 Confidential Wrapper) | `0xbD875FBC6048461f703691793049Da082CeF9e78` | Zama testnet wrapper |
+| `USDCMock` (Mintable 6-dec Underlying ERC-20) | `0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC` | Zama testnet mock |
+| Zama `BNB_ACL_HOST` | `0x9Adac873Ae2f737AF011f0778305Cff0B220ac36` | Zama protocol |
+| Zama `BNB_FHEVM_EXECUTOR` | `0x24f6bBCd97E2FE90E43cb9C32B89A9828d8Ece08` | Zama protocol |
+| Zama `BNB_KMS_VERIFIER` | `0x1F7CAD0c05fDED5F988683AdfDB4F242b310cdcB` | Zama protocol |
+
+**Open Judge Sale #0** on `0xF023…6DAF`: "CipherBid v3 Judge Sealed-Bid Sale", 100,000 CBR funded, $0.50–$1.20 8-tick ladder (reserve $0.50, tick $0.10), open until **Jan 18, 2027 6:21 PM PST** ([create tx](https://testnet.bscscan.com/tx/0x47c3c735c3383f8d8ca7129b756c20fb23b5f9698aaccd15cceab7ea6080f4bd)).
 
 ---
 
@@ -117,4 +121,4 @@ npm run build
    This deploys `ConfidentialSaleToken` + `ConfidentialSealedBidSale` wired to live `cUSDCMock`, creates Genesis Sale #0, and writes `frontend/src/config/deployment.json`.
 3. Rebuild `frontend/` (`cd frontend && npm run build`) and deploy to Render using the included `render.yaml` (COOP/COEP plus a CSP compatible with Zama FHEVM WASM, wallet RPCs, and the testnet relayer).
 
-> **Note:** `main` remains the live v2 demo. This v3 branch is not deployed to BSC Testnet; verification is local Hardhat FHEVM only.
+> **Note:** `main` and the live Render demo remain on v2 until v3 is verified and approved for merge. The v3 pro-rata contracts above are deployed and Sourcify `exact_match` verified on BSC Testnet. The live 3+ bidder pro-rata + k-anonymity proof is still pending.
