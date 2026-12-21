@@ -1123,7 +1123,7 @@ export default function App() {
             <p className="mt-3 text-sm leading-relaxed text-slate-300 sm:text-base">
               Place your token sale bid with complete privacy. Your dollar amount and maximum price
               are encrypted right inside your browser—so bots, whales, and even the seller can
-              never peek at your bid. CipherBid v3 discovers the uniform clearing price inside
+              never peek at your bid. CipherBid discovers the uniform clearing price inside
               Zama FHE, so the seller cannot pick or override it. Everyone who qualifies pays the
               same fair price, and unused funds come straight back privately.
             </p>
@@ -1738,7 +1738,7 @@ export default function App() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Shield className="h-3.5 w-3.5 text-emerald-400" />
-            <span>CipherBid v3 — Trustless FHE sealed-bid sales powered by Zama FHEVM v0.14</span>
+            <span>CipherBid — Trustless FHE sealed-bid sales powered by Zama FHEVM v0.14</span>
           </div>
           <span>BNB Smart Chain Testnet (Chain 97) • ERC-7984 cUSDCMock</span>
         </div>
