@@ -13,7 +13,7 @@ export const BNB_FAUCET_URL = "https://www.bnbchain.org/en/testnet-faucet";
 
 export const MAX_UINT64 = 18_446_744_073_709_551_615n;
 export const SETTLEMENT_TIMEOUT_SEC = 7n * 86400n;
-export const MAX_SINGLE_TX_SETTLE = 6n;
+export const MAX_SINGLE_TX_SETTLE = 4n;
 export const MAX_DEMAND_BATCH = 2n;
 export const PRICE_TICK_COUNT = 8;
 
@@ -194,6 +194,11 @@ export const SEALED_BID_SALE_ABI = [
           { name: "publicTotalsEnabled", type: "bool" },
           { name: "publicTotalsFinalized", type: "bool" },
           { name: "clearingComputed", type: "bool" },
+          { name: "fillRatioFinalized", type: "bool" },
+          { name: "proRataEnabled", type: "bool" },
+          { name: "independentFills", type: "bool" },
+          { name: "clearFillDemand", type: "uint64" },
+          { name: "clearFillSupply", type: "uint64" },
           { name: "clearTotalRaised", type: "uint64" },
           { name: "clearTotalSold", type: "uint64" },
         ],
@@ -324,6 +329,28 @@ export const SEALED_BID_SALE_ABI = [
     outputs: [{ name: "", type: "bytes32" }],
   },
   {
+    name: "getEncryptedFillRatioInputs",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "saleId", type: "uint256" }],
+    outputs: [
+      { name: "fillDemand", type: "bytes32" },
+      { name: "fillSupply", type: "bytes32" },
+    ],
+  },
+  {
+    name: "finalizeFillRatio",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "saleId", type: "uint256" },
+      { name: "clearFillDemand", type: "uint64" },
+      { name: "clearFillSupply", type: "uint64" },
+      { name: "decryptionProof", type: "bytes" },
+    ],
+    outputs: [],
+  },
+  {
     name: "getPriceLadder",
     type: "function",
     stateMutability: "view",
@@ -430,6 +457,10 @@ export const SEALED_BID_SALE_ABI = [
   { type: "error", name: "ClearingAlreadyComputed", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "ClearingAlreadyFinalized", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "InvalidClearingTick", inputs: [{ name: "clearingPrice", type: "uint64" }] },
+  { type: "error", name: "FillRatioNotReady", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "FillRatioAlreadyFinalized", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "PublicFillRatioDisabled", inputs: [{ name: "saleId", type: "uint256" }] },
+  { type: "error", name: "InvalidFillRatio", inputs: [{ name: "clearFillDemand", type: "uint64" }, { name: "clearFillSupply", type: "uint64" }] },
   { type: "error", name: "NotSeller", inputs: [{ name: "caller", type: "address" }] },
   { type: "error", name: "MaxBiddersReached", inputs: [{ name: "saleId", type: "uint256" }] },
   { type: "error", name: "BidAlreadySubmitted", inputs: [{ name: "saleId", type: "uint256" }, { name: "bidder", type: "address" }] },
@@ -493,7 +524,9 @@ export function formatWalletError(err: unknown): string {
   if (/SaleNotStarted/i.test(raw)) return "This sale has not opened yet.";
   if (/SaleStillActive/i.test(raw)) return "This sale is still open—wait for the countdown to finish.";
   if (/InvalidClearingTick/i.test(raw)) return "The KMS-verified clearing price must match a published ladder tick.";
-  if (/UsePaginatedSettlement/i.test(raw)) return "This sale has more than 6 bidders—use batch settlement.";
+  if (/UsePaginatedSettlement/i.test(raw)) return "This sale has more than 4 bidders—use batch settlement.";
+  if (/FillRatioNotReady/i.test(raw)) return "Lock the KMS-verified fill ratio before settling a 3+ bidder sale.";
+  if (/PublicFillRatioDisabled/i.test(raw)) return "Fill-ratio publication stays disabled for sales with fewer than 3 bidders.";
   if (/UsePaginatedDemand/i.test(raw)) return "This sale has more than 2 bidders—use batched FHE demand discovery.";
   if (/DemandIncomplete/i.test(raw)) return "Finish accumulating encrypted demand before computing the clearing price.";
   if (/ClearingNotComputed/i.test(raw)) return "Compute the encrypted clearing price before locking it with a KMS proof.";

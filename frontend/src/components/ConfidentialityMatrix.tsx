@@ -46,6 +46,20 @@ const MATRIX_ROWS = [
     why: "Per-tick demand stays encrypted so individual bids cannot be reverse-engineered from the curve.",
   },
   {
+    field: "Aggregate Fill Ratio (supply / demand)",
+    type: "euint64 → KMS proof",
+    mode: "aggregate" as const,
+    who: "Everyone (only if ≥ 3 bidders)",
+    why: "Needed because FHE.div requires a plaintext divisor. Never published for 1–2 bidder sales, so a small sale cannot leak an individual's exact order size.",
+  },
+  {
+    field: "Pro-Rata Token Allocation",
+    type: "euint64 (ERC-7984)",
+    mode: "encrypted" as const,
+    who: "Only you (wallet signature)",
+    why: "When a ≥ 3 bidder sale is oversubscribed, every qualifying bidder gets the same floor(desired × supply / demand) share. Rounding dust stays unsold.",
+  },
+  {
     field: "Total Raised & Total Sold",
     type: "euint64 → KMS proof",
     mode: "aggregate" as const,
@@ -100,7 +114,8 @@ export function ConfidentialityMatrix() {
             <li>• Bids are encrypted in your browser before touching BNB Chain.</li>
             <li>• Uniform clearing price is discovered inside FHE—the seller cannot override it.</li>
             <li>• Isolated refunds, isolated seller withdrawals, and 7-day emergency cancel protection.</li>
-            <li>• 3-bidder k-anonymity gate keeps small-sale aggregate totals private.</li>
+            <li>• 3-bidder k-anonymity gate keeps small-sale aggregate totals and fill ratios private.</li>
+            <li>• Oversubscribed 3+ bidder sales fill pro-rata; rounding dust stays in unsold tokens.</li>
           </ul>
         </div>
       </div>

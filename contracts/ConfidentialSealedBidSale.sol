@@ -26,19 +26,32 @@ import {IERC7984} from "./IERC7984.sol";
  *      - H-2 (Anti-Sybil Bond): Optional refundable native bidBondWei per bid (0 = frictionless).
  *      - M-1 (Isolated Refunds): claimRefund() and claimTokens() are independent so a broken
  *        or malicious saleToken can NEVER trap a bidder's cUSDC refund.
- *      - M-2 (Fair Settlement Order): Deterministic pseudo-random settlementOffset eliminates
- *        index-0 FIFO sniping at zero extra FHE HCU cost.
+ *      - M-2 (Fair Settlement Order): For < 3 bidder sales, a pseudo-random settlementOffset
+ *        is the privacy-preserving fallback when a public fill ratio would leak demand.
  *      - M-3 (k-Anonymity Gate): Aggregate totals are only made publicly decryptable when
  *        bidderCount >= 3, preventing deduction of individual bids in 1-2 bidder sales.
  *      - V3-1 (Trustless Clearing): 8-tick FHE demand curve; highest tick with demand >=
  *        funded whole supply wins; undersubscribed sales clear at reserve.
  *      - V3-2 (Isolated Seller Withdrawals): cUSDC proceeds and unsold sale tokens withdraw
  *        independently so a reverting sale token cannot block the seller's cUSDC payout.
+ *      - V3-3 (Privacy-Preserving Pro-Rata): When bidderCount >= 3, KMS verifies aggregate
+ *        clearing-tick demand and funded whole supply. If demand > supply, every qualifying
+ *        bidder receives floor(desired * supply / demand) and a private refund for the rest.
+ *        Rounding dust stays in unsold tokens. Sales with < 3 bidders NEVER publish demand
+ *        or a fill ratio; they settle with encrypted sequential fills so a 1- or 2-bidder
+ *        sale cannot leak an individual's exact order size.
+ *
+ *      Privacy boundary:
+ *      - Individual deposit, maxPrice, allocation, cost, and refund stay euint64 with
+ *        per-bidder ACL only.
+ *      - Aggregate demand / fill ratio is public only when bidderCount >= 3.
+ *      - FHE.div / FHE.mulDiv require a plaintext divisor, which is why the >= 3 path
+ *        uses a KMS-verified aggregate ratio rather than an encrypted denominator.
  */
 contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     uint64 public constant TOKEN_UNIT = 1_000_000; // 6 decimals (matches cUSDCMock & CBR)
     uint16 public constant MAX_BIDDERS_LIMIT = 64;
-    uint16 public constant MAX_SINGLE_TX_SETTLE = 6;
+    uint16 public constant MAX_SINGLE_TX_SETTLE = 4;
     uint16 public constant MAX_DEMAND_BATCH = 2;
     uint8 public constant PRICE_TICK_COUNT = 8;
     uint16 public constant MIN_BIDDERS_FOR_PUBLIC_TOTALS = 3;
@@ -70,7 +83,7 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         uint256 bidBondWei;        // optional refundable native anti-Sybil bond (0 allowed)
         uint64 priceTickSize;      // ladder step in micro-cUSDC; ticks = reserve + i * tickSize
         uint64 clearingPrice;      // locked after KMS verification, >= reservePrice
-        uint32 settlementOffset;   // pseudo-random start index for fair fill order
+        uint32 settlementOffset;   // < 3 bidder fallback only; 0 when pro-rata/100% independent fills run
         uint256 demandCount;       // bidders whose demand has been accumulated
         uint256 settledCount;      // number of bidders settled so far
         SaleStatus status;
@@ -79,6 +92,11 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         bool publicTotalsEnabled;  // true only when bidderCount >= 3 (k-anonymity)
         bool publicTotalsFinalized;
         bool clearingComputed;     // encrypted clearing tick published for KMS
+        bool fillRatioFinalized;   // true once settlement may begin
+        bool proRataEnabled;       // true only for >= 3 bidder oversubscribed sales
+        bool independentFills;     // true when >= 3: 100% or pro-rata, no sequential remainder
+        uint64 clearFillDemand;    // KMS aggregate whole-token demand at clearing; 0 if < 3
+        uint64 clearFillSupply;    // KMS funded whole supply; 0 if < 3
         uint64 clearTotalRaised;   // populated only after KMS checkSignatures (6-dec cUSDC)
         uint64 clearTotalSold;     // populated only after KMS checkSignatures (6-dec CBR)
     }
@@ -91,6 +109,8 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         euint64 remainingWhole;    // whole tokens remaining during settlement
         euint64 totalSoldWhole;    // whole tokens sold during settlement
         euint64 clearingPriceEnc;  // FHE-discovered uniform clearing price (micro-cUSDC)
+        euint64 fillDemandEnc;     // encrypted demand at the locked clearing tick
+        euint64 fillSupplyEnc;     // encrypted funded whole-token supply
         euint64[8] demandWhole;    // encrypted whole-token demand at each ladder tick
     }
 
@@ -134,6 +154,13 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     event ClearingDiscoveryStarted(uint256 indexed saleId, uint256 bidderCount);
     event DemandBatchProcessed(uint256 indexed saleId, uint256 demandSoFar, uint256 totalBidders);
     event ClearingPriceComputed(uint256 indexed saleId);
+    event FillRatioInputsPublished(uint256 indexed saleId);
+    event FillRatioFinalized(
+        uint256 indexed saleId,
+        uint64 clearFillDemand,
+        uint64 clearFillSupply,
+        bool proRataEnabled
+    );
     event SettlementStarted(uint256 indexed saleId, uint64 clearingPrice, uint32 settlementOffset);
     event SettlementBatchProcessed(uint256 indexed saleId, uint256 settledSoFar, uint256 totalBidders);
     event SaleSettled(
@@ -179,6 +206,10 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     error ClearingAlreadyComputed(uint256 saleId);
     error ClearingAlreadyFinalized(uint256 saleId);
     error InvalidClearingTick(uint64 clearingPrice);
+    error FillRatioNotReady(uint256 saleId);
+    error FillRatioAlreadyFinalized(uint256 saleId);
+    error PublicFillRatioDisabled(uint256 saleId);
+    error InvalidFillRatio(uint64 clearFillDemand, uint64 clearFillSupply);
     error NotSeller(address caller);
     error MaxBiddersReached(uint256 saleId);
     error BidAlreadySubmitted(uint256 saleId, address bidder);
@@ -280,6 +311,11 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
             publicTotalsEnabled: false,
             publicTotalsFinalized: false,
             clearingComputed: false,
+            fillRatioFinalized: false,
+            proRataEnabled: false,
+            independentFills: false,
+            clearFillDemand: 0,
+            clearFillSupply: 0,
             clearTotalRaised: 0,
             clearTotalSold: 0
         });
@@ -404,6 +440,7 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         if (bidderCount == 0) {
             sale.clearingPrice = sale.reservePrice;
             sale.clearingComputed = true;
+            sale.fillRatioFinalized = true;
             _startSettlement(saleId);
             _finalizeSettlement(saleId);
             return;
@@ -436,6 +473,7 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         if (count == 0) {
             sale.clearingPrice = sale.reservePrice;
             sale.clearingComputed = true;
+            sale.fillRatioFinalized = true;
             _startSettlement(saleId);
             _finalizeSettlement(saleId);
             return;
@@ -509,7 +547,67 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         FHE.checkSignatures(handles, abiEncodedCleartexts, decryptionProof);
 
         sale.clearingPrice = clearClearingPrice;
+
+        uint256 bidderCount = _saleBidders[saleId].length;
+        if (bidderCount >= MIN_BIDDERS_FOR_PUBLIC_TOTALS) {
+            _publishFillRatioInputs(saleId);
+        } else {
+            // Privacy fallback: never publish 1- or 2-bidder demand.
+            sale.fillRatioFinalized = true;
+            sale.proRataEnabled = false;
+            sale.independentFills = false;
+            _startSettlement(saleId);
+        }
+    }
+
+    /**
+     * @notice Permissionless KMS lock of the aggregate fill ratio for sales with
+     *         >= 3 bidders. The seller cannot substitute demand or supply figures.
+     */
+    function finalizeFillRatio(
+        uint256 saleId,
+        uint64 clearFillDemand,
+        uint64 clearFillSupply,
+        bytes calldata decryptionProof
+    ) external nonReentrant {
+        SaleConfig storage sale = _getSaleStorage(saleId);
+        if (sale.status != SaleStatus.Discovering) revert SaleNotDiscovering(saleId);
+        if (sale.clearingPrice == 0) revert ClearingNotComputed(saleId);
+        if (_saleBidders[saleId].length < MIN_BIDDERS_FOR_PUBLIC_TOTALS) {
+            revert PublicFillRatioDisabled(saleId);
+        }
+        if (sale.fillRatioFinalized) revert FillRatioAlreadyFinalized(saleId);
+
+        EncryptedSaleTotals storage totals = _saleTotals[saleId];
+        bytes32[] memory handles = new bytes32[](2);
+        handles[0] = FHE.toBytes32(totals.fillDemandEnc);
+        handles[1] = FHE.toBytes32(totals.fillSupplyEnc);
+        bytes memory abiEncodedCleartexts = abi.encode(clearFillDemand, clearFillSupply);
+        FHE.checkSignatures(handles, abiEncodedCleartexts, decryptionProof);
+
+        sale.clearFillDemand = clearFillDemand;
+        sale.clearFillSupply = clearFillSupply;
+        sale.independentFills = true;
+        sale.proRataEnabled = clearFillDemand > clearFillSupply && clearFillDemand > 0;
+        sale.fillRatioFinalized = true;
+
+        emit FillRatioFinalized(saleId, clearFillDemand, clearFillSupply, sale.proRataEnabled);
         _startSettlement(saleId);
+    }
+
+    function _publishFillRatioInputs(uint256 saleId) internal {
+        SaleConfig storage sale = _getSaleStorage(saleId);
+        EncryptedSaleTotals storage totals = _saleTotals[saleId];
+        uint8 tickIndex = uint8((sale.clearingPrice - sale.reservePrice) / sale.priceTickSize);
+
+        totals.fillDemandEnc = totals.demandWhole[tickIndex];
+        totals.fillSupplyEnc = FHE.div(totals.fundedTokens, TOKEN_UNIT);
+        FHE.allowThis(totals.fillDemandEnc);
+        FHE.allowThis(totals.fillSupplyEnc);
+        FHE.makePubliclyDecryptable(totals.fillDemandEnc);
+        FHE.makePubliclyDecryptable(totals.fillSupplyEnc);
+
+        emit FillRatioInputsPublished(saleId);
     }
 
     function _accumulateDemand(uint256 saleId, uint256 batchSize) internal {
@@ -594,6 +692,7 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     function settleSale(uint256 saleId) external nonReentrant {
         SaleConfig storage sale = _getSaleStorage(saleId);
         if (sale.status != SaleStatus.Settling) revert SaleNotSettling(saleId);
+        if (!sale.fillRatioFinalized) revert FillRatioNotReady(saleId);
         uint256 count = _saleBidders[saleId].length;
         if (count > MAX_SINGLE_TX_SETTLE) {
             revert UsePaginatedSettlement(count, MAX_SINGLE_TX_SETTLE);
@@ -613,6 +712,7 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     function settleBatch(uint256 saleId, uint256 batchSize) external nonReentrant {
         SaleConfig storage sale = _getSaleStorage(saleId);
         if (sale.status != SaleStatus.Settling) revert SaleNotSettling(saleId);
+        if (!sale.fillRatioFinalized) revert FillRatioNotReady(saleId);
         if (batchSize == 0) revert InvalidSaleParams();
         _processBatch(saleId, batchSize);
     }
@@ -638,8 +738,9 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     function _startSettlement(uint256 saleId) internal {
         SaleConfig storage sale = _getSaleStorage(saleId);
         uint256 totalBidders = _saleBidders[saleId].length;
-        uint32 offset = totalBidders > 1
-            ? uint32(
+        uint32 offset = 0;
+        if (!sale.independentFills && totalBidders > 1) {
+            offset = uint32(
                 uint256(
                     keccak256(
                         abi.encodePacked(
@@ -650,8 +751,8 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
                         )
                     )
                 ) % totalBidders
-            )
-            : 0;
+            );
+        }
 
         sale.settlementOffset = offset;
         sale.settledCount = 0;
@@ -692,18 +793,32 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
         euint64 remainingWhole = totals.remainingWhole;
         euint64 totalRaised = totals.totalRaised;
         euint64 totalSoldWhole = totals.totalSoldWhole;
+        bool independent = sale.independentFills;
+        bool proRata = sale.proRataEnabled;
+        uint64 fillSupply = sale.clearFillSupply;
+        uint64 fillDemand = sale.clearFillDemand;
 
         for (uint256 i = start; i < end; i++) {
-            // M-2 FIX: Fair pseudo-random offset iteration (zero extra HCU)
-            address bidderAddr = bidders[(offset + i) % totalBidders];
+            address bidderAddr = independent
+                ? bidders[i]
+                : bidders[(offset + i) % totalBidders];
             SealedBid storage bid = _bids[saleId][bidderAddr];
 
             ebool qualifies = FHE.ge(bid.maxPrice, clearingPrice);
             euint64 qualifiedDeposit = FHE.select(qualifies, bid.deposit, zero64);
             euint64 desiredWhole = FHE.div(qualifiedDeposit, clearingPrice);
 
-            euint64 allocatedWhole = FHE.min(desiredWhole, remainingWhole);
-            remainingWhole = FHE.sub(remainingWhole, allocatedWhole);
+            euint64 allocatedWhole;
+            if (independent) {
+                // >= 3 bidders: 100% fill if undersubscribed, else round-down pro-rata.
+                allocatedWhole = proRata
+                    ? FHE.mulDiv(desiredWhole, fillSupply, fillDemand)
+                    : desiredWhole;
+            } else {
+                // < 3 bidder privacy fallback: encrypted sequential remainder, no public demand.
+                allocatedWhole = FHE.min(desiredWhole, remainingWhole);
+                remainingWhole = FHE.sub(remainingWhole, allocatedWhole);
+            }
 
             euint64 actualCost = FHE.mul(allocatedWhole, clearingPrice);
             euint64 refund = FHE.sub(bid.deposit, actualCost);
@@ -994,6 +1109,16 @@ contract ConfidentialSealedBidSale is ZamaBscConfig, ReentrancyGuard {
     function getEncryptedClearingPrice(uint256 saleId) external view returns (euint64) {
         _validateSaleId(saleId);
         return _saleTotals[saleId].clearingPriceEnc;
+    }
+
+    function getEncryptedFillRatioInputs(uint256 saleId)
+        external
+        view
+        returns (euint64 fillDemand, euint64 fillSupply)
+    {
+        _validateSaleId(saleId);
+        EncryptedSaleTotals storage totals = _saleTotals[saleId];
+        return (totals.fillDemandEnc, totals.fillSupplyEnc);
     }
 
     function getMyBidHandles(uint256 saleId, address bidder)

@@ -50,17 +50,19 @@ export function InteractiveSandbox() {
   };
 
   const clearingPrice = useMemo(() => discoverClearing(supply, bidders), [supply, bidders]);
+  const clearingDemand = demandAt(clearingPrice, bidders);
+  const oversubscribed = clearingDemand > supply;
 
-  let remaining = supply;
   const results = bidders.map((b) => {
     const qualifies = b.maxPrice >= clearingPrice;
     const qualifiedDeposit = qualifies ? b.deposit : 0;
     const desired = Math.floor(qualifiedDeposit / clearingPrice);
-    const allocated = Math.min(desired, remaining);
-    remaining -= allocated;
+    const allocated = oversubscribed
+      ? Math.floor((desired * supply) / clearingDemand)
+      : desired;
     const actualCost = allocated * clearingPrice;
     const refund = b.deposit - actualCost;
-    return { ...b, qualifies, allocated, actualCost, refund };
+    return { ...b, qualifies, desired, allocated, actualCost, refund };
   });
 
   const totalSold = results.reduce((s, r) => s + r.allocated, 0);
@@ -77,13 +79,14 @@ export function InteractiveSandbox() {
             <span className="text-xs text-slate-400">No wallet needed</span>
           </div>
           <h2 className="mt-2 text-xl font-bold text-white">
-            See How Trustless FHE Clearing Works Under the Hood
+            See How Trustless FHE Clearing and Pro-Rata Fills Work
           </h2>
           <p className="mt-1 max-w-2xl text-sm text-slate-400">
             Adjust token supply. CipherBid walks an 8-tick ladder from the $0.50 reserve and
-            picks the highest price whose encrypted demand still fills the sale. The seller
-            cannot override that clearing price. Each bidder&apos;s secret deposit and max
-            price stay masked until you sign as that bidder.
+            picks the highest price whose encrypted demand still fills the sale. If that
+            3-bidder sale is oversubscribed, every qualifying bidder receives the same
+            proportional share of their order. The seller cannot override the clearing price.
+            Each bidder&apos;s secret deposit and max price stay masked until you sign as that bidder.
           </p>
         </div>
 
@@ -110,17 +113,18 @@ export function InteractiveSandbox() {
           <input
             type="range"
             min={400}
-            max={3000}
+            max={5000}
             step={100}
             value={supply}
             onChange={(e) => {
               setSupply(Number(e.target.value));
               setSettled(false);
+              setRevealedBidders(new Set());
             }}
             className="mt-2 w-full accent-amber-400"
           />
           <p className="mt-1 text-[11px] text-slate-500">
-            Lower supply to force the FHE ladder to raise the clearing price above reserve.
+            Lower supply to raise the clearing price and trigger pro-rata fills.
           </p>
         </div>
 
@@ -131,7 +135,9 @@ export function InteractiveSandbox() {
           </div>
           <p className="mt-1 text-[11px] text-slate-500">
             Highest of 8 ticks (${TICKS[0].toFixed(2)}–${TICKS[7].toFixed(2)}) where demand still
-            covers supply. Undersubscribed sales stay at the ${RESERVE.toFixed(2)} reserve.
+            covers supply. {oversubscribed
+              ? `Oversubscribed: each qualifying order fills ${supply.toLocaleString()}/${clearingDemand.toLocaleString()}.`
+              : "Undersubscribed or exact fill: qualifying orders fill 100%."}
           </p>
         </div>
 
@@ -244,8 +250,8 @@ export function InteractiveSandbox() {
                     <p className="pt-1 text-[11px] text-slate-400">
                       {!r.qualifies
                         ? "Max price was below the FHE clearing price → 100% refunded privately."
-                        : r.refund > 0
-                        ? "Supply cap hit → partial fill + exact unused balance refunded privately."
+                        : r.allocated < r.desired
+                        ? `Pro-rata fill: ${r.allocated.toLocaleString()} of ${r.desired.toLocaleString()} requested CBR. Unfilled cUSDC refunded privately.`
                         : "Full fill at the trustless clearing price!"}
                     </p>
                   </div>

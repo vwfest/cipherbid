@@ -72,10 +72,11 @@ Standard on-chain token sales expose every bid size and price in the public memp
 - **Isolated seller withdrawals (v3):** `withdrawPaymentProceeds()` and `withdrawUnsoldTokens()` are independent, so a reverting sale token cannot block the seller's cUSDC payout.
 - **Optional Anti-Sybil Bid Bond (H-2):** Sellers may set an optional refundable native `bidBondWei` (`0` for frictionless testnet sales), refunded cleanly on `claim()` or `claimRefund()`.
 - **Isolated Refund Path (M-1):** `claimRefund()` and `claimTokens()` track independent state flags, and one-click `claim()` delivers `cUSDCMock` refunds first with `try/catch` around `saleToken` delivery—so a broken or malicious launch token can never trap bidder funds.
-- **Fair Randomized Settlement Order (M-2):** `_initSettlement()` derives a deterministic pseudo-random `settlementOffset` from `block.prevrandao` + `blockhash(block.number - 1)`, eliminating index-0 FIFO sniping at zero extra FHE HCU cost.
-- **3-Bidder k-Anonymity Gate (M-3):** Aggregate totals (`totalRaised`, `totalSold`) are only marked publicly decryptable when `bidderCount >= 3`, preventing deduction of individual fills in 1–2 bidder sales.
+- **Privacy-preserving pro-rata fills (v3):** When `bidderCount >= 3`, KMS verifies aggregate clearing-tick demand and funded whole supply. If demand > supply, each qualifying bidder receives `floor(desired * supply / demand)` and a private refund for the unfilled portion. Rounding dust stays in unsold tokens. Sales with `< 3` bidders never publish demand or a fill ratio; they use encrypted sequential fills so a 1- or 2-bidder sale cannot leak an individual's exact order size.
+- **Fair Randomized Settlement Order (M-2):** Used only as the `< 3` bidder privacy fallback. `_startSettlement()` derives a deterministic pseudo-random `settlementOffset` from `block.prevrandao` + `blockhash(block.number - 1)`.
+- **3-Bidder k-Anonymity Gate (M-3):** Aggregate totals (`totalRaised`, `totalSold`) and the public fill ratio are only marked publicly decryptable when `bidderCount >= 3`, preventing deduction of individual fills in 1–2 bidder sales.
 - **Strict FHE ACL Hygiene & Supply Cap (M-4):** Every individual bid handle is granted **only** to `address(this)` and the bidder (`FHE.allow`). `ConfidentialSaleToken` tracks `_mintedSupply` against `type(uint64).max` and provides a capped testnet `faucetMint()` (≤ 1M CBR/call) so any judge can test the full sale lifecycle.
-- **HCU-Safe Scalar `euint64` Math:** Demand batches are capped at `MAX_DEMAND_BATCH = 2` (8 ticks × per-bidder `euint64` div). Single-tx `settleSale()` is capped at `<= 6` bidders because settlement HCU depth grows with the sequential remaining-supply chain. Larger sales use permissionless `accumulateDemandBatch()` + `settleBatch()`.
+- **HCU-Safe Scalar `euint64` Math:** Demand batches are capped at `MAX_DEMAND_BATCH = 2` (8 ticks × per-bidder `euint64` div). Independent pro-rata / 100% fills use `FHE.mulDiv`, so single-tx `settleSale()` is capped at `<= 4` bidders. Larger sales use permissionless `accumulateDemandBatch()` + `settleBatch()`.
 ---
 
 ## 5. Verified BSC Testnet Infrastructure (Chain 97)
@@ -98,6 +99,7 @@ Standard on-chain token sales expose every bid size and price in the public memp
 # Install contract dependencies & run the v3 FHEVM test suite
 npm install
 npx hardhat test
+# GitHub Actions (.github/workflows/ci.yml) runs the same tests plus the frontend build.
 
 # Build the production web frontend
 cd frontend

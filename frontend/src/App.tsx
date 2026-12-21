@@ -54,6 +54,7 @@ import {
 } from "./config/contracts";
 import {
   decryptPublicClearingPriceWithProof,
+  decryptPublicFillRatioWithProof,
   decryptPublicTotalsWithProof,
   decryptUserHandles,
   encryptSealedBid,
@@ -89,6 +90,11 @@ interface SaleView {
   publicTotalsEnabled: boolean;
   publicTotalsFinalized: boolean;
   clearingComputed: boolean;
+  fillRatioFinalized: boolean;
+  proRataEnabled: boolean;
+  independentFills: boolean;
+  clearFillDemand: bigint;
+  clearFillSupply: bigint;
   clearTotalRaised: bigint;
   clearTotalSold: bigint;
   bidderCount: bigint;
@@ -802,7 +808,45 @@ export default function App() {
         args: [activeSale.id],
       });
 
-      if (afterLock.status === 3) {
+      if (
+        afterLock.status === 2 &&
+        afterLock.clearingPrice > 0n &&
+        !afterLock.fillRatioFinalized &&
+        activeSale.bidderCount >= 3n
+      ) {
+        showToast("info", "Fetching KMS proof for the aggregate fill ratio (3+ bidder k-anonymity)...");
+        const [fillDemandHandle, fillSupplyHandle] = await publicClient.readContract({
+          address: saleAddr,
+          abi: SEALED_BID_SALE_ABI,
+          functionName: "getEncryptedFillRatioInputs",
+          args: [activeSale.id],
+        });
+        const fillProof = await decryptPublicFillRatioWithProof({
+          publicClient,
+          fillDemandHandle,
+          fillSupplyHandle,
+        });
+        await sendAndVerifyTx({
+          contractAddress: saleAddr,
+          abi: SEALED_BID_SALE_ABI as unknown as Abi,
+          functionName: "finalizeFillRatio",
+          args: [
+            activeSale.id,
+            fillProof.clearFillDemand,
+            fillProof.clearFillSupply,
+            fillProof.decryptionProof,
+          ],
+        });
+      }
+
+      const afterFill = await publicClient.readContract({
+        address: saleAddr,
+        abi: SEALED_BID_SALE_ABI,
+        functionName: "getSale",
+        args: [activeSale.id],
+      });
+
+      if (afterFill.status === 3) {
         if (activeSale.bidderCount <= MAX_SINGLE_TX_SETTLE) {
           showToast("info", "Settling encrypted bids at the locked clearing price...");
           await sendAndVerifyTx({
@@ -812,7 +856,7 @@ export default function App() {
             args: [activeSale.id],
           });
         } else {
-          let settled = afterLock.settledCount;
+          let settled = afterFill.settledCount;
           while (settled < activeSale.bidderCount) {
             showToast(
               "info",
@@ -1314,6 +1358,11 @@ export default function App() {
                     {activeSale.status >= 3 && activeSale.clearingPrice > 0n && (
                       <div className="mt-4 rounded-xl border border-amber-400/25 bg-amber-400/10 px-4 py-2.5 text-xs text-amber-100">
                         Trustless FHE clearing price locked at ${formatMicro(activeSale.clearingPrice)} per CBR. The seller cannot override this tick.
+                        {activeSale.proRataEnabled
+                          ? ` Oversubscribed: qualifying bids fill pro-rata at ${String(activeSale.clearFillSupply)}/${String(activeSale.clearFillDemand)} of each order.`
+                          : activeSale.independentFills
+                          ? " Undersubscribed or exact fill: every qualifying bid receives 100%."
+                          : " Fewer than 3 bidders: demand stays private and fills use the encrypted fallback."}
                       </div>
                     )}
 
