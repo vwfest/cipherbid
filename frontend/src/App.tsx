@@ -1111,6 +1111,7 @@ export default function App() {
       <main className="mx-auto max-w-6xl space-y-6 px-4 pt-8 sm:px-6">
         {/* Hero Section */}
         <section className="glass-card-highlight relative overflow-hidden rounded-3xl p-6 sm:p-8">
+          <div className="grid items-center gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] lg:gap-8">
           <div className="max-w-3xl">
             <div className="inline-flex items-center gap-2 rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1 text-xs font-medium text-amber-300">
               <Sparkles className="h-3.5 w-3.5" />
@@ -1156,6 +1157,17 @@ export default function App() {
                 </a>
               </div>
             )}
+          </div>
+            <figure className="mx-auto w-full max-w-4xl overflow-hidden rounded-2xl border border-amber-400/25 bg-[#07090F] shadow-xl shadow-amber-500/10 ring-1 ring-white/5 lg:max-w-none">
+              <img
+                src="/cipherbid-hero.jpg"
+                alt="CipherBid — Bid in Secret. Settle Fairly. Confidential sealed-bid token sales on BNB Chain, powered by Zama FHE, with 8-tick FHE clearing, encrypted pro-rata fills, and Sourcify verification."
+                width={1280}
+                height={720}
+                decoding="async"
+                className="aspect-[16/9] h-auto w-full object-cover"
+              />
+            </figure>
           </div>
         </section>
 
